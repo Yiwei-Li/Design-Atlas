@@ -1,8 +1,10 @@
-"""Local-only integration checks. Each test owns an empty temporary Mac home."""
+"""Local-only integration checks. Each test owns a temporary data directory."""
 
 import json
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 from io import BytesIO
@@ -15,25 +17,27 @@ from PIL import Image
 
 import analysis
 import library
-
-with patch.object(Path, "home", return_value=Path("/nonexistent")):
-    import server
+import server
 
 
 class Atlas(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="Atlas tests ")
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name).resolve() / "Image library"
-        server.CONFIG = self.root.parent / "Config/.env"
-        server.cfg = server.read(server.ROOT / ".env.example")
-        server.lib = None
+        data = Path(folder.name).resolve() / "data"
+        self.root = data / "library"
+        self.enterContext(patch.object(server, "DATA", data))
+        self.enterContext(
+            patch.object(server, "cfg", server.read(server.ROOT / ".env.example"))
+        )
+        self.enterContext(patch.object(server, "lib", None))
+        self.enterContext(patch.object(server, "issue", ""))
         self.client = TestClient(
             server.app,
             base_url="http://127.0.0.1:8765",
             headers={"Origin": "http://127.0.0.1:8765", "X-Atlas": "1"},
         )
-        self.post("open", path=str(self.root), create=True)
+        self.post("open", create=True)
         f = BytesIO()
         Image.new("RGB", (25, 17), "red").save(f, "PNG")
         self.data = f.getvalue()
@@ -88,6 +92,24 @@ class Atlas(unittest.TestCase):
             self.assertIn("error", self.upload()[0])
         self.assertEqual(len(self.state()["images"]), 13)
 
+    def test_storage_is_locked_to_private_project_data(self):
+        self.configure(enabled=False)
+        outside = self.root.parent.parent / "outside"
+        response = self.client.post(
+            "/api/open", json={"path": str(outside), "create": True}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(outside.exists())
+        for path in ("/data/.env", "/data/library/design_atlas.db"):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 404)
+            self.assertNotIn(b"fake-private", response.content)
+        with patch.object(server, "DATA", self.root.parent.parent / "linked"):
+            server.DATA.symlink_to(self.root.parent, target_is_directory=True)
+            self.assertEqual(self.client.post("/api/open", json={}).status_code, 400)
+            with self.assertRaises(SystemExit):
+                server.load_config()
+
     def test_moves(self):
         self.post("category", name="Web Design")
         self.assertTrue((self.catalog / "web-design.md").exists())
@@ -121,11 +143,13 @@ class Atlas(unittest.TestCase):
         self.assertEqual(len(list((self.root / "images/product").iterdir())), 2)
         self.assertEqual(len(list((self.root / "images/interior-design").iterdir())), 1)
         shutil.rmtree(self.catalog)
-        self.post("open", path=str(self.root))
+        self.post("open")
         self.assertTrue((self.catalog / "product.md").exists())
-        copy = self.root.parent / "Portable"
+        portable_data = self.root.parent.parent / "Portable"
+        copy = portable_data / "library"
         shutil.copytree(self.root, copy)
-        self.post("open", path=str(copy))
+        with patch.object(server, "DATA", portable_data):
+            self.post("open")
         self.assertEqual(self.client.get("/api/image/" + ids[0]).content, self.data)
         (copy / after["path"]).unlink()
         with self.assertRaises(library.Problem):
@@ -218,7 +242,7 @@ class Atlas(unittest.TestCase):
                 "UPDATE images SET analysis_status='processing' WHERE image_id=?",
                 (bad,),
             )
-        self.post("open", path=str(self.root))
+        self.post("open")
         self.assertEqual(self.state()["images"][0]["analysis_status"], "interrupted")
         self.assertFalse(server.process())
 
@@ -250,8 +274,8 @@ class Atlas(unittest.TestCase):
             self.assertFalse(server.process())
             self.assertFalse(calls)
             self.configure(key="fake-private-0002")
-            server.cfg = server.read(server.CONFIG)
-            self.assertEqual(server.CONFIG.stat().st_mode & 0o777, 0o600)
+            server.cfg = server.load_config()
+            self.assertEqual((server.DATA / ".env").stat().st_mode & 0o777, 0o600)
             self.assertEqual(self.state()["providers"]["OPENAI"]["suffix"], "••••0002")
             self.configure(provider="ANTHROPIC", model="claude-haiku-4-5")
             server.process()
@@ -295,8 +319,6 @@ class Atlas(unittest.TestCase):
         self.assertFalse(self.state()["images"])
 
     def test_background_resume(self):
-        import time
-
         self.upload(2)
         self.configure()
         seen = []
@@ -327,6 +349,47 @@ class Atlas(unittest.TestCase):
             self.assertEqual(seen, [0, 1])
             self.assertEqual(len(self.state()["vocabulary"]), 1)
             self.assertIn("Contrast", (self.catalog / "interior-design.md").read_text())
+
+    def test_on_demand_worker_finishes_current_image_only(self):
+        self.upload(2)
+        self.configure()
+        session = server.BrowserSessions()
+        started = threading.Event()
+        finish = threading.Event()
+
+        def reply(settings, **fields):
+            started.set()
+            if not finish.wait(timeout=3):
+                raise RuntimeError("Test timed out.")
+            return analysis.Result(
+                title="Red",
+                analysis="Contrast",
+                existing_tag_ids=[],
+                proposed_new_tags=[],
+            )
+
+        with (
+            patch.object(server, "browser_sessions", session),
+            patch.object(analysis, "request", side_effect=reply) as provider,
+            self.client,
+        ):
+            self.assertFalse(server.process())
+            provider.assert_not_called()
+            session.pages = 1
+            server.wake.set()
+            try:
+                self.assertTrue(started.wait(timeout=2))
+                session.pages = 0
+            finally:
+                finish.set()
+            deadline = time.monotonic() + 2
+            while server.busy and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(
+                sorted(p["analysis_status"] for p in self.state()["images"]),
+                ["completed", "pending"],
+            )
+            provider.assert_called_once()
 
     def test_formats_and_conflicts(self):
         for fmt, ext in [("JPEG", "jpg"), ("WEBP", "webp")]:

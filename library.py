@@ -266,11 +266,6 @@ class Library:
         )
         self.root = p.resolve()
         check(p == self.root, "Use the real folder path without symbolic links.")
-        repo = Path(__file__).resolve().parent
-        check(
-            not self.root.is_relative_to(repo) and not repo.is_relative_to(self.root),
-            "Keep your library separate from the project.",
-        )
         self.db = self.root / "design_atlas.db"
         if create:
             check(

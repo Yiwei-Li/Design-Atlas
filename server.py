@@ -1,16 +1,24 @@
+import asyncio
+import errno
 import json
+import os
 import re
+import socket
 import sqlite3
+import subprocess
+import sys
 import threading
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
@@ -35,7 +43,10 @@ from library import (
 )
 
 ROOT = Path(__file__).resolve().parent
-CONFIG = Path.home() / "Library/Application Support/DesignAtlas/.env"
+DATA = ROOT / "data"
+INSTANCE = sha256(os.fsencode(ROOT)).hexdigest()
+STARTUP_GRACE = 15
+CLOSE_GRACE = 10
 lock = threading.RLock()
 wake = threading.Event()
 stop = threading.Event()
@@ -67,27 +78,87 @@ def read(path):
     }
 
 
-cfg = read(ROOT / ".env.example")
-if CONFIG.exists():
+def load_config():
+    defaults = read(ROOT / ".env.example")
+    local = DATA / ".env"
     try:
+        check(not DATA.is_symlink() and not local.is_symlink(), "Unsafe config path.")
+        if local.exists():
+            check(local.is_file(), "Expected a settings file.")
+            DATA.chmod(0o700)
+            local.chmod(0o600)
+            defaults.update({k: v for k, v in read(local).items() if k in defaults})
+        configured_port = defaults["PORT"]
         check(
-            not CONFIG.is_symlink() and not CONFIG.parent.is_symlink(), "Invalid config"
+            type(configured_port) is int and 1024 <= configured_port <= 65535,
+            "Invalid port.",
         )
-        CONFIG.parent.chmod(0o700)
-        CONFIG.chmod(0o600)
-        cfg.update(read(CONFIG))
     except storage_errors:
-        raise SystemExit("Cannot read Design Atlas .env. Check JSON quoting.") from None
-port = int(cfg["PORT"])
+        raise SystemExit(
+            "Cannot read data/.env. Use the format in .env.example and a port between 1024 and 65535."
+        ) from None
+    return defaults
+
+
+cfg = read(ROOT / ".env.example")
+port = cfg["PORT"]
+
+
+class BrowserSessions:
+    """Track pages and HTTP requests for a Dock-launched server."""
+
+    def __init__(self):
+        self.pages = 0
+        self.requests = 0
+        self.idle_until = monotonic() + STARTUP_GRACE
+        self.closing = asyncio.Event()
+
+    async def events(self):
+        self.pages += 1
+        wake.set()
+        try:
+            # A streaming response observes the browser disconnect even if
+            # pagehide never ran, for example when the browser was force quit.
+            while not self.closing.is_set():
+                yield ": connected\n\n"
+                try:
+                    await asyncio.wait_for(self.closing.wait(), timeout=15)
+                except TimeoutError:
+                    pass
+        finally:
+            self.pages -= 1
+            if not self.pages:
+                self.idle_until = monotonic() + CLOSE_GRACE
+
+    async def wait_until_idle(self):
+        while True:
+            await asyncio.sleep(0.25)
+            # The worker and mutating handlers can hold this lock. Try again
+            # on the next tick instead of blocking the web server.
+            if not lock.acquire(blocking=False):
+                continue
+            try:
+                if (
+                    not (self.pages or self.requests or busy)
+                    and monotonic() >= self.idle_until
+                ):
+                    stop.set()
+                    self.closing.set()
+                    return
+            finally:
+                lock.release()
+
+
+browser_sessions: BrowserSessions | None = None
 
 
 def persist(**changes):
-    check(not CONFIG.parent.is_symlink(), "Unsafe config folder.")
+    check(not DATA.is_symlink(), "Unsafe data folder.")
     new = cfg | changes
-    CONFIG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    CONFIG.parent.chmod(0o700)
+    DATA.mkdir(exist_ok=True, mode=0o700)
+    DATA.chmod(0o700)
     atomic(
-        CONFIG,
+        DATA / ".env",
         "".join(f"{k}={json.dumps(v, ensure_ascii=False)}\n" for k, v in new.items()),
     )
     cfg.update(changes)
@@ -115,6 +186,10 @@ def process():
     global busy
     with lock:
         if not lib or not enabled() or busy:
+            return False
+        if browser_sessions is not None and (
+            stop.is_set() or not browser_sessions.pages
+        ):
             return False
         library = lib
         settings = cfg.copy()
@@ -145,6 +220,15 @@ def process():
             with lock, library.connect() as db:
                 latest = one(db, SELECT + " WHERE image_id=?", key)
                 data = library.path(relative(latest)).read_bytes()
+            if browser_sessions is not None and not browser_sessions.pages:
+                # The last page closed while we were preparing the image.
+                # Put it back since no provider request has been made.
+                with lock, library.transaction() as (db, _):
+                    db.execute(
+                        "UPDATE images SET analysis_status='pending' WHERE image_id=?",
+                        (key,),
+                    )
+                return False
             result = analysis.request(
                 settings,
                 data=data,
@@ -198,21 +282,28 @@ def worker():
 @asynccontextmanager
 async def lifespan(app):
     global lib, issue
-    if cfg["LIBRARY_PATH"]:
-        try:
-            lib = Library(cfg["LIBRARY_PATH"])
-        except Problem as e:
-            issue = str(e)
-        except storage_errors:
-            issue = "Library unavailable. Check drive, files and permissions."
+    lib, issue = None, ""
+    try:
+        path = library_path()
+        check(not path.is_symlink(), "Use a real folder for data/library.")
+        if path.exists() and (not path.is_dir() or any(path.iterdir())):
+            lib = Library(path)
+    except Problem as e:
+        issue = str(e)
+    except storage_errors:
+        issue = "Library unavailable. Check data/library and its permissions."
     stop.clear()
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
     wake.set()
-    yield
-    stop.set()
-    wake.set()
-    thread.join(2)
+    if browser_sessions is not None:
+        browser_sessions.idle_until = monotonic() + STARTUP_GRACE
+    try:
+        yield
+    finally:
+        stop.set()
+        wake.set()
+        thread.join(2)
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -239,10 +330,16 @@ async def protect(request: Request, call_next):
         or int(h["content-length"]) > LIMIT * 10 + 1048576
     ):
         return error("Batch too large. Limit 320 MB.", 413)
+    session = browser_sessions if request.url.path != "/api/session" else None
+    if session is not None:
+        session.requests += 1
     try:
         r = await call_next(request)
     except Exception:  # noqa: BLE001 - keep internal errors and credentials out of HTTP responses
         return error("Operation failed. Check library access and file conflicts.", 409)
+    finally:
+        if session is not None:
+            session.requests -= 1
     r.headers.update(
         {
             "Cache-Control": "no-store",
@@ -265,16 +362,34 @@ async def invalid(request, e):
 
 
 @app.get("/health")
-def health():
-    return {"ok": True}
+async def health(request: Request):
+    status = {
+        "ok": True,
+        "service": "design-atlas",
+        "instance": INSTANCE,
+        "pid": os.getpid(),
+    }
+    session = browser_sessions
+    if request.headers.get("x-atlas-launch") == INSTANCE and session is not None:
+        if session.closing.is_set():
+            return JSONResponse(status, status_code=503)
+        if not session.pages:
+            session.idle_until = max(session.idle_until, monotonic() + STARTUP_GRACE)
+    return status
+
+
+@app.get("/api/session")
+async def page_session():
+    if browser_sessions is None:
+        return Response(status_code=204)
+    return StreamingResponse(browser_sessions.events(), media_type="text/event-stream")
 
 
 @app.get("/api/state")
 def state(tag: str | None = None):
     with lock:
         result = {
-            "path": cfg["LIBRARY_PATH"]
-            or str(Path.home() / "Documents/Design Atlas Data"),
+            "path": str(DATA / "library"),
             "active": cfg["ACTIVE_PROVIDER"],
             "enabled": cfg["ENABLED"],
             "ready": enabled(),
@@ -296,14 +411,18 @@ def state(tag: str | None = None):
                 result.update(lib.snapshot(tag), opened=True)
             except storage_errors:
                 result.update(
-                    issue="Library unavailable. Reconnect your drive and reopen."
+                    issue="Library unavailable. Check data/library and reopen."
                 )
         return result
 
 
 class Open(Strict):
-    path: str
     create: bool = False
+
+
+def library_path():
+    check(not DATA.is_symlink(), "Use a real data folder inside the project.")
+    return DATA / "library"
 
 
 @app.post("/api/open")
@@ -311,20 +430,10 @@ def choose(req: Open):
     global lib, issue, warning
     with lock:
         check(not busy, "Wait for current analysis to finish.")
-        path = Path(req.path).resolve()
-        check(
-            not CONFIG.is_relative_to(path) and not path.is_relative_to(CONFIG.parent),
-            "Choose a separate library folder.",
-        )
-        check(
-            not (req.create and str(path) == cfg["LIBRARY_PATH"]),
-            "Reconnect the existing library or use another folder.",
-        )
-        candidate = Library(req.path, req.create)
-        persist(
-            LIBRARY_PATH=str(candidate.root),
-            ENABLED=cfg["ENABLED"] and str(candidate.root) == cfg["LIBRARY_PATH"],
-        )
+        path = library_path()
+        if req.create:
+            DATA.mkdir(exist_ok=True, mode=0o700)
+        candidate = Library(path, req.create)
         lib, issue, warning = candidate, "", ""
         wake.set()
 
@@ -540,16 +649,123 @@ def vocabulary(req: Vocabulary):
 
 app.mount("/", StaticFiles(directory=ROOT / "dist", html=True, check_dir=False))
 
+
+def loopback_socket():
+    listener = socket.socket()
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
+    except OSError:
+        listener.close()
+        raise
+    return listener
+
+
+def launch_backend():
+    """Start one backend per address and return the URL once it is ready."""
+    if not (ROOT / "dist/index.html").is_file():
+        raise SystemExit("Run ./setup.sh in the project folder first.")
+    url = f"http://127.0.0.1:{port}"
+    conflict = (
+        f"Port {port} is in use. Change PORT in data/.env or stop the other service."
+    )
+    child = None
+    deadline = monotonic() + STARTUP_GRACE
+    with httpx.Client(timeout=0.5, trust_env=False) as client:
+        while monotonic() < deadline:
+            if child is None:
+                try:
+                    listener = loopback_socket()
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise SystemExit(
+                            f"Cannot open port {port}: {exc.strerror}"
+                        ) from None
+                else:
+                    with listener:
+                        fd = listener.fileno()
+                        child = subprocess.Popen(
+                            [
+                                sys.executable,
+                                str(ROOT / "server.py"),
+                                "--serve",
+                                str(fd),
+                            ],
+                            pass_fds=(fd,),
+                            start_new_session=True,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+            if child is not None and child.poll() is not None:
+                raise SystemExit(
+                    "Design Atlas could not start. See README.md for debugging."
+                )
+            try:
+                response = client.get(
+                    url + "/health", headers={"X-Atlas-Launch": INSTANCE}
+                )
+            except httpx.RequestError:
+                sleep(0.1)
+                continue
+            try:
+                ours = response.json().get("instance") == INSTANCE
+            except (AttributeError, ValueError):
+                ours = False
+            if not ours:
+                raise SystemExit(conflict)
+            if response.is_success:
+                return url
+            sleep(0.1)
+    raise SystemExit(
+        conflict
+        if child is None
+        else "Design Atlas took too long to start. See README.md."
+    )
+
+
+async def serve_on_demand(http_server, listener):
+    server_task = asyncio.create_task(http_server.serve(sockets=[listener]))
+    idle_task = asyncio.create_task(browser_sessions.wait_until_idle())
+    try:
+        done, _ = await asyncio.wait(
+            (server_task, idle_task), return_when=asyncio.FIRST_COMPLETED
+        )
+        if idle_task in done:
+            idle_task.result()
+            http_server.should_exit = True
+        await server_task
+    finally:
+        idle_task.cancel()
+
+
 if __name__ == "__main__":
-    import socket
+    cfg = load_config()
+    port = cfg["PORT"]
+    if sys.argv[1:] == ["--open"]:
+        subprocess.run(["/usr/bin/open", "-a", "Google Chrome", launch_backend()], check=True)
+        sys.exit()
 
     import uvicorn
 
-    # Bind before starting the worker, so a second launch cannot pick up jobs.
-    with socket.socket() as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", port))
-        sock.listen()
-        uvicorn.Server(
-            uvicorn.Config(app, host="127.0.0.1", port=port, access_log=False)
-        ).run(sockets=[sock])
+    on_demand = len(sys.argv) == 3 and sys.argv[1] == "--serve"
+    if not on_demand and len(sys.argv) != 1:
+        raise SystemExit("Use server.py to debug or server.py --open to launch Safari.")
+    http_server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            access_log=False,
+            timeout_graceful_shutdown=5 if on_demand else None,
+        )
+    )
+    if on_demand:
+        with socket.socket(fileno=int(sys.argv[2])) as sock:
+            check(sock.getsockname() == ("127.0.0.1", port), "Unexpected listener.")
+            browser_sessions = BrowserSessions()
+            asyncio.run(serve_on_demand(http_server, sock))
+    else:
+        with loopback_socket() as sock:
+            http_server.run(sockets=[sock])

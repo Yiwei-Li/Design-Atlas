@@ -1,4 +1,7 @@
 .env
+/data/
+/.cache/
+/Design Atlas.app/
 .venv/
 __pycache__/
 node_modules/
