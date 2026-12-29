@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "noUnusedLocals": true
   },
-  "include": ["*.tsx"]
+  "include": ["src"]
 }

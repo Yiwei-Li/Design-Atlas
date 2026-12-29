@@ -9,7 +9,7 @@ from typing import Annotated
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from library import check, picture
+from .library import check, picture
 
 Short = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)

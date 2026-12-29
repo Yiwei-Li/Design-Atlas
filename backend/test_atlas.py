@@ -1,5 +1,6 @@
 """Local-only integration checks. Each test owns a temporary data directory."""
 
+import asyncio
 import json
 import shutil
 import tempfile
@@ -15,9 +16,7 @@ import httpx
 from fastapi.testclient import TestClient
 from PIL import Image
 
-import analysis
-import library
-import server
+from . import analysis, library, server
 
 
 class Atlas(unittest.TestCase):
@@ -28,7 +27,7 @@ class Atlas(unittest.TestCase):
         self.root = data / "library"
         self.enterContext(patch.object(server, "DATA", data))
         self.enterContext(
-            patch.object(server, "cfg", server.read(server.ROOT / ".env.example"))
+            patch.object(server, "cfg", server.read(server.DEFAULT_CONFIG))
         )
         self.enterContext(patch.object(server, "lib", None))
         self.enterContext(patch.object(server, "issue", ""))
@@ -351,6 +350,12 @@ class Atlas(unittest.TestCase):
             self.assertIn("Contrast", (self.catalog / "interior-design.md").read_text())
 
     def test_on_demand_worker_finishes_current_image_only(self):
+        self.assert_current_analysis_finishes(from_dock=False)
+
+    def test_dock_quit_finishes_current_image_only(self):
+        self.assert_current_analysis_finishes(from_dock=True)
+
+    def assert_current_analysis_finishes(self, *, from_dock):
         self.upload(2)
         self.configure()
         session = server.BrowserSessions()
@@ -379,7 +384,14 @@ class Atlas(unittest.TestCase):
             server.wake.set()
             try:
                 self.assertTrue(started.wait(timeout=2))
-                session.pages = 0
+                if from_dock:
+                    session.request_quit()
+                    response = self.client.post(
+                        "/api/category", json={"name": "Late edit"}
+                    )
+                    self.assertEqual(response.status_code, 503)
+                else:
+                    session.pages = 0
             finally:
                 finish.set()
             deadline = time.monotonic() + 2
@@ -456,3 +468,32 @@ class Atlas(unittest.TestCase):
                 self.assertEqual(
                     self.state()["images"][0]["analysis_provider"], provider
                 )
+
+
+class DesktopShutdown(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_quit_waits_for_grace_period_and_requests(self):
+        with (
+            patch.object(server, "monotonic", return_value=100) as clock,
+            patch.object(server, "stop", threading.Event()),
+            patch.object(server, "wake", threading.Event()),
+        ):
+            session = server.BrowserSessions()
+            session.pages = 1
+            session.requests = 1
+            session.request_quit()
+            waiter = asyncio.create_task(session.wait_until_idle())
+            try:
+                clock.return_value = 109
+                await asyncio.sleep(0.3)
+                self.assertFalse(waiter.done())
+
+                clock.return_value = 111
+                await asyncio.sleep(0.3)
+                self.assertFalse(waiter.done())
+
+                session.requests = 0
+                await asyncio.wait_for(waiter, timeout=1)
+                self.assertTrue(session.closing.is_set())
+            finally:
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)

@@ -5,13 +5,12 @@ import os
 import re
 import socket
 import sqlite3
-import subprocess
 import sys
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -22,9 +21,9 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-import analysis
-from analysis import Strict
-from library import (
+from . import analysis
+from .analysis import Strict
+from .library import (
     LIMIT,
     SELECT,
     Library,
@@ -42,8 +41,10 @@ from library import (
     uid,
 )
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
+DEFAULT_CONFIG = ROOT / "backend/.env.example"
+FRONTEND_DIST = ROOT / "frontend/dist"
 INSTANCE = sha256(os.fsencode(ROOT)).hexdigest()
 STARTUP_GRACE = 15
 CLOSE_GRACE = 10
@@ -79,7 +80,7 @@ def read(path):
 
 
 def load_config():
-    defaults = read(ROOT / ".env.example")
+    defaults = read(DEFAULT_CONFIG)
     local = DATA / ".env"
     try:
         check(not DATA.is_symlink() and not local.is_symlink(), "Unsafe config path.")
@@ -95,12 +96,12 @@ def load_config():
         )
     except storage_errors:
         raise SystemExit(
-            "Cannot read data/.env. Use the format in .env.example and a port between 1024 and 65535."
+            "Cannot read data/.env. Use the format in backend/.env.example and a port between 1024 and 65535."
         ) from None
     return defaults
 
 
-cfg = read(ROOT / ".env.example")
+cfg = read(DEFAULT_CONFIG)
 port = cfg["PORT"]
 
 
@@ -111,7 +112,17 @@ class BrowserSessions:
         self.pages = 0
         self.requests = 0
         self.idle_until = monotonic() + STARTUP_GRACE
+        self.quit_at: float | None = None
         self.closing = asyncio.Event()
+
+    def request_quit(self):
+        if self.quit_at is None:
+            self.quit_at = monotonic() + CLOSE_GRACE
+            stop.set()
+            wake.set()
+
+    def can_start_analysis(self):
+        return bool(self.pages) and self.quit_at is None and not stop.is_set()
 
     async def events(self):
         self.pages += 1
@@ -138,10 +149,10 @@ class BrowserSessions:
             if not lock.acquire(blocking=False):
                 continue
             try:
-                if (
-                    not (self.pages or self.requests or busy)
-                    and monotonic() >= self.idle_until
-                ):
+                if self.quit_at is None and self.pages:
+                    continue
+                deadline = self.idle_until if self.quit_at is None else self.quit_at
+                if not (self.requests or busy) and monotonic() >= deadline:
                     stop.set()
                     self.closing.set()
                     return
@@ -187,9 +198,7 @@ def process():
     with lock:
         if not lib or not enabled() or busy:
             return False
-        if browser_sessions is not None and (
-            stop.is_set() or not browser_sessions.pages
-        ):
+        if browser_sessions is not None and not browser_sessions.can_start_analysis():
             return False
         library = lib
         settings = cfg.copy()
@@ -220,8 +229,11 @@ def process():
             with lock, library.connect() as db:
                 latest = one(db, SELECT + " WHERE image_id=?", key)
                 data = library.path(relative(latest)).read_bytes()
-            if browser_sessions is not None and not browser_sessions.pages:
-                # The last page closed while we were preparing the image.
+            if (
+                browser_sessions is not None
+                and not browser_sessions.can_start_analysis()
+            ):
+                # The session ended while we were preparing the image.
                 # Put it back since no provider request has been made.
                 with lock, library.transaction() as (db, _):
                     db.execute(
@@ -325,20 +337,26 @@ async def protect(request: Request, call_next):
         return error("Local access only.", 403)
     if request.method != "GET" and (h.get("x-atlas") != "1" or not h.get("origin")):
         return error("Invalid origin.", 403)
+    session = browser_sessions
+    if session is not None and (
+        session.closing.is_set()
+        or (request.method != "GET" and session.quit_at is not None)
+    ):
+        return error("Design Atlas is quitting.", 503)
     if request.url.path == "/api/import" and (
         not h.get("content-length", "").isdigit()
         or int(h["content-length"]) > LIMIT * 10 + 1048576
     ):
         return error("Batch too large. Limit 320 MB.", 413)
-    session = browser_sessions if request.url.path != "/api/session" else None
-    if session is not None:
+    tracked = session is not None and request.url.path != "/api/session"
+    if tracked:
         session.requests += 1
     try:
         r = await call_next(request)
     except Exception:  # noqa: BLE001 - keep internal errors and credentials out of HTTP responses
         return error("Operation failed. Check library access and file conflicts.", 409)
     finally:
-        if session is not None:
+        if tracked:
             session.requests -= 1
     r.headers.update(
         {
@@ -362,20 +380,13 @@ async def invalid(request, e):
 
 
 @app.get("/health")
-async def health(request: Request):
-    status = {
+async def health():
+    return {
         "ok": True,
         "service": "design-atlas",
         "instance": INSTANCE,
         "pid": os.getpid(),
     }
-    session = browser_sessions
-    if request.headers.get("x-atlas-launch") == INSTANCE and session is not None:
-        if session.closing.is_set():
-            return JSONResponse(status, status_code=503)
-        if not session.pages:
-            session.idle_until = max(session.idle_until, monotonic() + STARTUP_GRACE)
-    return status
 
 
 @app.get("/api/session")
@@ -647,7 +658,7 @@ def vocabulary(req: Vocabulary):
         refresh()
 
 
-app.mount("/", StaticFiles(directory=ROOT / "dist", html=True, check_dir=False))
+app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True, check_dir=False))
 
 
 def loopback_socket():
@@ -662,72 +673,28 @@ def loopback_socket():
     return listener
 
 
-def launch_backend():
-    """Start one backend per address and return the URL once it is ready."""
-    if not (ROOT / "dist/index.html").is_file():
-        raise SystemExit("Run ./setup.sh in the project folder first.")
-    url = f"http://127.0.0.1:{port}"
-    conflict = (
-        f"Port {port} is in use. Change PORT in data/.env or stop the other service."
-    )
-    child = None
-    deadline = monotonic() + STARTUP_GRACE
-    with httpx.Client(timeout=0.5, trust_env=False) as client:
-        while monotonic() < deadline:
-            if child is None:
-                try:
-                    listener = loopback_socket()
-                except OSError as exc:
-                    if exc.errno != errno.EADDRINUSE:
-                        raise SystemExit(
-                            f"Cannot open port {port}: {exc.strerror}"
-                        ) from None
-                else:
-                    with listener:
-                        fd = listener.fileno()
-                        child = subprocess.Popen(
-                            [
-                                sys.executable,
-                                str(ROOT / "server.py"),
-                                "--serve",
-                                str(fd),
-                            ],
-                            pass_fds=(fd,),
-                            start_new_session=True,
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
-            if child is not None and child.poll() is not None:
-                raise SystemExit(
-                    "Design Atlas could not start. See README.md for debugging."
-                )
-            try:
-                response = client.get(
-                    url + "/health", headers={"X-Atlas-Launch": INSTANCE}
-                )
-            except httpx.RequestError:
-                sleep(0.1)
-                continue
-            try:
-                ours = response.json().get("instance") == INSTANCE
-            except (AttributeError, ValueError):
-                ours = False
-            if not ours:
-                raise SystemExit(conflict)
-            if response.is_success:
-                return url
-            sleep(0.1)
-    raise SystemExit(
-        conflict
-        if child is None
-        else "Design Atlas took too long to start. See README.md."
-    )
+async def announce_ready(http_server):
+    while not http_server.started:
+        await asyncio.sleep(0.025)
+    print(json.dumps({"url": f"http://127.0.0.1:{port}"}), flush=True)
 
 
-async def serve_on_demand(http_server, listener):
+def watch_launcher(loop, session):
+    # The native app owns the writing end. Closing it requests a graceful exit
+    # and also covers the launcher being force quit.
+    with suppress(OSError):
+        os.read(sys.stdin.fileno(), 1)
+    with suppress(RuntimeError):
+        loop.call_soon_threadsafe(session.request_quit)
+
+
+async def serve_on_demand(http_server, listener, session):
+    threading.Thread(
+        target=watch_launcher, args=(asyncio.get_running_loop(), session), daemon=True
+    ).start()
     server_task = asyncio.create_task(http_server.serve(sockets=[listener]))
-    idle_task = asyncio.create_task(browser_sessions.wait_until_idle())
+    idle_task = asyncio.create_task(session.wait_until_idle())
+    ready_task = asyncio.create_task(announce_ready(http_server))
     try:
         done, _ = await asyncio.wait(
             (server_task, idle_task), return_when=asyncio.FIRST_COMPLETED
@@ -737,35 +704,56 @@ async def serve_on_demand(http_server, listener):
             http_server.should_exit = True
         await server_task
     finally:
+        ready_task.cancel()
         idle_task.cancel()
 
 
-if __name__ == "__main__":
-    cfg = load_config()
-    port = cfg["PORT"]
-    if sys.argv[1:] == ["--open"]:
-        subprocess.run(["/usr/bin/open", "-a", "Google Chrome", launch_backend()], check=True)
-        sys.exit()
-
+def main():
     import uvicorn
 
-    on_demand = len(sys.argv) == 3 and sys.argv[1] == "--serve"
-    if not on_demand and len(sys.argv) != 1:
-        raise SystemExit("Use server.py to debug or server.py --open to launch Safari.")
-    http_server = uvicorn.Server(
-        uvicorn.Config(
-            app,
-            host="127.0.0.1",
-            port=port,
-            access_log=False,
-            timeout_graceful_shutdown=5 if on_demand else None,
+    global cfg, port, browser_sessions
+    desktop = sys.argv[1:] == ["--desktop"]
+    if not desktop and len(sys.argv) != 1:
+        raise SystemExit("Run python -m backend.server to start the local server.")
+    try:
+        cfg = load_config()
+        port = cfg["PORT"]
+        if desktop and not (FRONTEND_DIST / "index.html").is_file():
+            raise SystemExit("Run ./setup.sh in the project folder first.")
+        try:
+            listener = loopback_socket()
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                raise SystemExit(
+                    f"Port {port} is in use. Stop the other service or change PORT in data/.env."
+                ) from None
+            raise SystemExit(f"Cannot listen on port {port}: {exc.strerror}") from None
+        with listener:
+            http_server = uvicorn.Server(
+                uvicorn.Config(
+                    app,
+                    host="127.0.0.1",
+                    port=port,
+                    access_log=False,
+                    timeout_graceful_shutdown=5 if desktop else None,
+                )
+            )
+            if desktop:
+                browser_sessions = BrowserSessions()
+                asyncio.run(serve_on_demand(http_server, listener, browser_sessions))
+            else:
+                http_server.run(sockets=[listener])
+    except SystemExit as exc:
+        if not desktop:
+            raise
+        message = (
+            exc.code
+            if isinstance(exc.code, str)
+            else "The local server could not start."
         )
-    )
-    if on_demand:
-        with socket.socket(fileno=int(sys.argv[2])) as sock:
-            check(sock.getsockname() == ("127.0.0.1", port), "Unexpected listener.")
-            browser_sessions = BrowserSessions()
-            asyncio.run(serve_on_demand(http_server, sock))
-    else:
-        with loopback_socket() as sock:
-            http_server.run(sockets=[sock])
+        print(json.dumps({"error": message}), flush=True)
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()
