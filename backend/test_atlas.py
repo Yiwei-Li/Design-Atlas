@@ -1,8 +1,10 @@
 """Local-only integration checks. Each test owns a temporary data directory."""
 
 import asyncio
+import base64
 import json
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -40,7 +42,6 @@ class Atlas(unittest.TestCase):
         f = BytesIO()
         Image.new("RGB", (25, 17), "red").save(f, "PNG")
         self.data = f.getvalue()
-        self.catalog = self.root / "catalog"
 
     def post(self, route, **data):
         r = self.client.post("/api/" + route, json=data)
@@ -50,21 +51,17 @@ class Atlas(unittest.TestCase):
     def state(self):
         return self.client.get("/api/state").json()
 
-    def upload(self, n=1, separate=False):
+    def upload(self, n=1, *, category=2):
         return self.client.post(
             "/api/import",
-            data={"category": "2", "separate": str(separate)},
+            data={"category": str(category)},
             files=[("files", ("Test [x].jpg", self.data, "text/plain"))] * n,
         ).json()
 
     def test_capture(self):
         self.assertEqual(
             sorted(p.name for p in self.root.iterdir()),
-            ["catalog", "design_atlas.db", "images"],
-        )
-        self.assertEqual(
-            sorted(p.name for p in self.catalog.iterdir()),
-            ["architecture.md", "art.md", "interior-design.md", "vocabulary.md"],
+            ["design_atlas.db", "images", "trash"],
         )
         self.assertEqual(
             sorted(p.name for p in (self.root / "images").iterdir()),
@@ -73,8 +70,6 @@ class Atlas(unittest.TestCase):
         self.upload()
         self.upload(10)
         photos = self.state()["images"]
-        self.assertEqual(len({p["upload_id"] for p in photos[:10]}), 1)
-        self.assertEqual({p["upload_order"] for p in photos[:10]}, set(range(10)))
         self.assertEqual(len({p["image_id"] for p in photos}), 11)
         for p in photos:
             self.assertEqual(
@@ -83,8 +78,8 @@ class Atlas(unittest.TestCase):
             )
             self.assertEqual((self.root / p["path"]).read_bytes(), self.data)
             self.assertEqual(p["palette"], ["#FF0000"])
-        self.upload(2, True)
-        self.assertNotEqual(*[p["upload_id"] for p in self.state()["images"][:2]])
+            self.assertNotIn("original_filename", p)
+        self.upload(2)
         self.data = b"not an image"
         self.assertIn("error", self.upload()[0])
         with patch.object(library, "LIMIT", 3):
@@ -109,18 +104,125 @@ class Atlas(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 server.load_config()
 
+    def test_import_draft_saves_atomically(self):
+        def submit(*contents):
+            return self.client.post(
+                "/api/import",
+                data={
+                    "category": "2",
+                    "atomic_batch": "true",
+                },
+                files=[
+                    ("files", (f"image-{i}.png", content, "image/png"))
+                    for i, content in enumerate(contents, 1)
+                ],
+            )
+
+        failed = submit(self.data, b"bad image", self.data)
+        self.assertEqual(failed.status_code, 400)
+        self.assertIn("Image 2:", failed.json()["detail"])
+        self.assertEqual(self.state()["images"], [])
+        self.assertEqual(list((self.root / "images/interior-design").iterdir()), [])
+
+        saved = submit(*([self.data] * 4))
+        self.assertEqual(saved.status_code, 200)
+        self.post("open")
+        images = self.state()["images"]
+        ids = {image["image_id"] for image in images}
+        self.assertEqual(ids, {result["id"] for result in saved.json()})
+        self.assertEqual(len(ids), 4)
+
+    def test_upgrade_preserves_images_tags_and_legacy_trash(self):
+        root = self.root.parent.parent / "legacy" / "library"
+        originals = root / "images" / "art"
+        originals.mkdir(parents=True)
+        trash = root / "trash"
+        trash.mkdir()
+        stray = trash / "occupied"
+        stray.write_text("Unrelated file")
+        db_path = root / "design_atlas.db"
+        keys = [library.uid(), library.uid()]
+        tag_id = library.uid()
+        with sqlite3.connect(db_path) as db:
+            db.executescript("""
+                CREATE TABLE categories(id INTEGER PRIMARY KEY, name TEXT, slug TEXT);
+                CREATE TABLE vocabulary(tag_id TEXT PRIMARY KEY, term TEXT,
+                    normalized TEXT UNIQUE, chinese TEXT, definition TEXT, kind TEXT,
+                    aliases_json TEXT, created_at TEXT);
+                CREATE TABLE images(image_id TEXT PRIMARY KEY, category_id INTEGER
+                    REFERENCES categories(id), file_ext TEXT, imported_at TEXT, source_url TEXT,
+                    palette_json TEXT, analysis_text TEXT, analysis_status TEXT, analysis_error TEXT,
+                    upload_id TEXT, upload_order INTEGER, original_filename TEXT, favorite INTEGER,
+                    title TEXT, analysis_provider TEXT, analysis_model TEXT, analyzed_at TEXT,
+                    deleted_at TEXT, tag_ids_json TEXT);
+                CREATE INDEX by_category ON images(category_id);
+                INSERT INTO categories VALUES(3, 'Art', 'art');
+                PRAGMA user_version=1;
+            """)
+            db.execute(
+                "INSERT INTO vocabulary VALUES(?, 'Warm Minimalism', 'warm minimalism', "
+                "'暖极简', 'A legacy tag', 'style', '[]', '2025-01-01')",
+                (tag_id,),
+            )
+            for i, key in enumerate(keys):
+                db.execute(
+                    "INSERT INTO images VALUES(?,3,'png','2025-01-01','',"
+                    "'[\"#FF0000\"]','Existing notes','completed',NULL,'set',?,'image.png',1,"
+                    "'Old title','OPENAI','model','2025-01-02',?,?)",
+                    (key, i, "2025-01-03" if i else None, json.dumps([tag_id])),
+                )
+                (originals / (key + ".png")).write_bytes(self.data)
+
+        with self.assertRaises(library.Problem):
+            library.Library(root)
+        self.assertTrue((originals / (keys[1] + ".png")).is_file())
+        with sqlite3.connect(db_path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+        stray.unlink()
+
+        migrated = library.Library(root)
+        snapshot = migrated.snapshot(tag_id)
+        images = {image["image_id"]: image for image in snapshot["images"]}
+        self.assertEqual(set(images), set(keys))
+        self.assertEqual(snapshot["vocabulary"][0]["term"], "Warm Minimalism")
+        self.assertEqual(snapshot["vocabulary"][0]["definition"], "A legacy tag")
+        self.assertNotIn("chinese", snapshot["vocabulary"][0])
+        self.assertNotIn("aliases", snapshot["vocabulary"][0])
+        for i, key in enumerate(keys):
+            image = images[key]
+            self.assertEqual(image["analysis_text"], "Existing notes")
+            self.assertEqual(image["tag_ids"], [tag_id])
+            self.assertEqual(image["trashed"], bool(i))
+            self.assertEqual(
+                image["path"], ("trash/" if i else "images/art/") + key + ".png"
+            )
+            self.assertEqual((root / image["path"]).read_bytes(), self.data)
+        with migrated.transaction() as (db, undo):
+            migrated.set_trashed(db, undo, images[keys[1]], False)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(images)")}
+            self.assertEqual(
+                columns,
+                {"image_id", "category_id", "file_ext", "imported_at", "source_url",
+                 "palette_json", "analysis_text", "analysis_status", "analysis_error"},
+            )
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            fields = {row[1] for row in db.execute("PRAGMA table_info(vocabulary)")}
+            self.assertTrue({"chinese", "aliases_json"}.isdisjoint(fields))
+        self.assertEqual((originals / (keys[1] + ".png")).read_bytes(), self.data)
+
     def test_moves(self):
+        catalog = self.root / "catalog"
+        catalog.mkdir()
+        legacy = catalog / "product.md"
+        legacy.write_text("# Older catalog")
         self.post("category", name="Web Design")
-        self.assertTrue((self.catalog / "web-design.md").exists())
         self.post("category", id=4, name="Product")
-        self.assertFalse((self.catalog / "web-design.md").exists())
         self.assertTrue((self.root / "images/product").is_dir())
         for name in ["../bad", "ART", "vocabulary", "interior_design"]:
             self.assertGreaterEqual(
                 self.client.post("/api/category", json={"name": name}).status_code, 400
             )
         ids = [r["id"] for r in self.upload(4)]
-        self.post("edit", ids=ids, action="favorite")
         before = self.state()["images"][-1]
         self.post("edit", ids=ids[:1], category=1, action="move")
         after = self.state()["images"][-1]
@@ -135,15 +237,13 @@ class Atlas(unittest.TestCase):
         )
         self.assertFalse((self.root / before["path"]).exists())
         self.assertEqual((self.root / after["path"]).read_bytes(), self.data)
-        self.assertIn(ids[0], (self.catalog / "architecture.md").read_text())
-        self.assertNotIn(ids[0], (self.catalog / "interior-design.md").read_text())
         self.assertFalse(list((self.root / "images/product").iterdir()))
         self.post("edit", ids=ids[1:3], category=4, action="move")
         self.assertEqual(len(list((self.root / "images/product").iterdir())), 2)
         self.assertEqual(len(list((self.root / "images/interior-design").iterdir())), 1)
-        shutil.rmtree(self.catalog)
         self.post("open")
-        self.assertTrue((self.catalog / "product.md").exists())
+        self.assertEqual(list(catalog.iterdir()), [legacy])
+        self.assertEqual(legacy.read_text(), "# Older catalog")
         portable_data = self.root.parent.parent / "Portable"
         copy = portable_data / "library"
         shutil.copytree(self.root, copy)
@@ -178,37 +278,20 @@ class Atlas(unittest.TestCase):
         self.assertFalse(server.process())
         self.configure()
 
-        def term(name, aliases=None):
-            if aliases is None:
-                aliases = []
-            return {
-                "term": name,
-                "chinese": "设计",
-                "definition": "Form 形",
-                "kind": "form",
-                "aliases": aliases,
-            }
-
-        def result(ids, terms):
-            return analysis.Result(
-                title="Red 红",
-                analysis="Rhythm 节奏",
-                existing_tag_ids=ids,
-                proposed_new_tags=terms,
-            )
-
         with patch.object(
             analysis,
             "request",
-            return_value=result([], [term("Warm Minimalism", ["Warm Minimalist"])]),
+            return_value=analysis.Result(analysis="Rhythm", tags=["Minimalism"]),
         ) as mock:
             server.process()
             key = self.state()["vocabulary"][0]["tag_id"]
-            mock.return_value = result(
-                [key], [term("Warm-minimalist"), term("Negative Space")]
+            self.assertEqual(self.state()["vocabulary"][0]["term"], "Minimalism")
+            mock.return_value = analysis.Result(
+                analysis="Rhythm", tags=["minimalism", "Minimalism", "Negative Space"]
             )
             server.process()
-            self.assertEqual(mock.call_args.kwargs["vocab"][0]["tag_id"], key)
+            self.assertEqual(mock.call_args.kwargs["vocab"], ["Minimalism"])
+            self.assertEqual(len(self.state()["images"][0]["tag_ids"]), 2)
         self.assertEqual(len(self.state()["vocabulary"]), 2)
         other = next(
             t["tag_id"] for t in self.state()["vocabulary"] if t["tag_id"] != key
@@ -230,7 +313,9 @@ class Atlas(unittest.TestCase):
         with patch.object(
             analysis,
             "request",
-            return_value=result(["missing"], [term("Must roll back")]),
+            return_value=analysis.Result(
+                analysis="Rhythm", tags=["Must roll back", "!!!"]
+            ),
         ):
             server.process()
         self.assertFalse(self.state()["vocabulary"])
@@ -244,6 +329,52 @@ class Atlas(unittest.TestCase):
         self.post("open")
         self.assertEqual(self.state()["images"][0]["analysis_status"], "interrupted")
         self.assertFalse(server.process())
+
+    def test_analysis_sends_all_vocabulary_and_reuses_names_across_collections(self):
+        self.configure()
+
+        def result(*names):
+            return analysis.Result(
+                analysis="Notes on visible design cues.",
+                tags=list(names),
+            )
+
+        with self.assertRaises(ValueError):
+            result(*[f"Tag {n}" for n in range(1, 10)])
+        art = self.upload(category=3)[0]["id"]
+        with patch.object(analysis, "request") as provider:
+            provider.return_value = result("Minimalism", "Color Blocking")
+            self.assertTrue(server.process())
+            self.assertEqual(provider.call_args.kwargs["category"], "Art")
+            self.assertEqual(provider.call_args.kwargs["vocab"], [])
+
+            interior = self.upload()[0]["id"]
+            provider.return_value = result("minimalism", "Open Plan")
+            self.assertTrue(server.process())
+            self.assertEqual(provider.call_args.kwargs["category"], "Interior Design")
+            self.assertEqual(
+                provider.call_args.kwargs["vocab"], ["Color Blocking", "Minimalism"]
+            )
+
+            snapshot = self.state()
+            vocabulary = {tag["term"]: tag["tag_id"] for tag in snapshot["vocabulary"]}
+            self.assertEqual(
+                set(vocabulary), {"Minimalism", "Color Blocking", "Open Plan"}
+            )
+            shared = vocabulary["Minimalism"]
+            images = {photo["image_id"]: photo for photo in snapshot["images"]}
+            self.assertEqual(
+                set(images[art]["tag_ids"]) & set(images[interior]["tag_ids"]),
+                {shared},
+            )
+
+            self.upload()
+            provider.return_value = result("Minimalism")
+            self.assertTrue(server.process())
+            self.assertEqual(
+                provider.call_args.kwargs["vocab"],
+                ["Color Blocking", "Minimalism", "Open Plan"],
+            )
 
     def test_settings_and_transport(self):
         self.upload()
@@ -297,16 +428,94 @@ class Atlas(unittest.TestCase):
             403,
         )
 
+    def test_model_discovery_and_sample_count(self):
+        self.configure(provider="ANTHROPIC", model="claude-haiku-4-5", enabled=False)
+        calls = []
+
+        def transport(request):
+            calls.append((request.url.host, request.url.path))
+            openai = request.url.host == "api.openai.com"
+            if openai:
+                self.assertEqual(request.headers["Authorization"], "Bearer draft-key-1234")
+            else:
+                self.assertIn("x-api-key", request.headers)
+            if request.method == "GET":
+                if openai and not request.url.params.get("after"):
+                    return httpx.Response(200, json={
+                        "data": [{"id": "gpt-6-luna"}],
+                        "has_more": True,
+                        "last_id": "gpt-6-luna",
+                    })
+                if openai:
+                    self.assertEqual(request.url.params["after"], "gpt-6-luna")
+                return httpx.Response(200, json={
+                    "data": [{"id": "custom-model", "display_name": "Custom model"}],
+                    "has_more": False,
+                })
+            body = json.loads(request.content)
+            content = body["input" if openai else "messages"][0]["content"]
+            encoded = content[1]["image_url"].split(",", 1)[1] if openai else content[0]["source"]["data"]
+            with Image.open(BytesIO(base64.b64decode(encoded))) as image:
+                self.assertEqual(image.size, (512, 384))
+            return httpx.Response(200, json={"input_tokens": 1000})
+
+        client = httpx.Client
+        with patch.object(httpx, "Client", side_effect=lambda **kw: client(
+            transport=httpx.MockTransport(transport), **kw
+        )):
+            models = self.post("models", provider="OPENAI", key="draft-key-1234")["models"]
+            self.assertEqual([model["id"] for model in models], ["custom-model", "gpt-6-luna"])
+            self.assertEqual(self.post("models", provider="ANTHROPIC")["models"][0]["name"], "Custom model")
+            for body in (
+                {"provider": "OPENAI", "key": "draft-key-1234", "model": "gpt-6-luna"},
+                {"provider": "ANTHROPIC", "model": "claude-haiku-4-5"},
+            ):
+                self.assertEqual(self.post("models/estimate", **body), {"input_tokens": 1000})
+        self.assertEqual([path for _, path in calls], ["/v1/models"] * 3 + [
+            "/v1/responses/input_tokens", "/v1/messages/count_tokens",
+        ])
+        self.assertFalse(self.state()["providers"]["OPENAI"]["suffix"])
+        self.assertFalse(self.state()["ready"])
+        self.assertEqual(self.state()["images"], [])
+
+    def test_pause_keeps_imports_local_until_resume(self):
+        self.upload()
+        self.configure()
+        self.post("analysis-status", enabled=False)
+        self.upload()
+        with patch.object(analysis, "request", return_value=analysis.Result(
+            analysis="Contrast",
+            tags=[],
+        )) as provider:
+            self.assertFalse(server.process())
+            provider.assert_not_called()
+            self.assertEqual([p["analysis_status"] for p in self.state()["images"]], ["pending"] * 2)
+            self.assertEqual(self.state()["providers"]["OPENAI"]["suffix"], "••••0001")
+            self.post("analysis-status", enabled=True)
+            self.assertTrue(server.process())
+            provider.assert_called_once()
+            self.assertEqual([p["analysis_status"] for p in self.state()["images"]], ["pending", "completed"])
+
     def test_trash(self):
         key = self.upload()[0]["id"]
         path = self.root / self.state()["images"][0]["path"]
+        trash = self.root / "trash" / path.name
+        trash.write_bytes(b"occupied")
+        resp = self.client.post("/api/edit", json={"action": "trash", "ids": [key]})
+        self.assertEqual(resp.status_code, 400)
+        self.assertTrue(path.is_file())
+        self.assertFalse(self.state()["images"][0]["trashed"])
+        self.assertEqual(trash.read_bytes(), b"occupied")
+        trash.unlink()
         for action in ["trash", "restore", "trash"]:
             self.post("edit", action=action, ids=[key])
-            self.assertEqual(
-                key in (self.catalog / "interior-design.md").read_text(),
-                action == "restore",
-            )
-            self.assertTrue(path.exists())
+            trashed = action == "trash"
+            self.assertEqual(self.state()["images"][0]["trashed"], trashed)
+            self.assertEqual(trash.exists(), trashed)
+            self.assertEqual(path.exists(), not trashed)
+            self.assertEqual((trash if trashed else path).read_bytes(), self.data)
+            self.assertEqual(self.client.get("/api/image/" + key).content, self.data)
+            self.post("open")
         self.assertNotEqual(
             self.client.post(
                 "/api/edit", json={"ids": [key], "action": "erase"}
@@ -315,6 +524,7 @@ class Atlas(unittest.TestCase):
         )
         self.post("edit", action="erase", ids=[key], confirm=True)
         self.assertFalse(path.exists())
+        self.assertFalse(trash.exists())
         self.assertFalse(self.state()["images"])
 
     def test_background_resume(self):
@@ -325,17 +535,8 @@ class Atlas(unittest.TestCase):
         def reply(settings, **fields):
             seen.append(len(fields["vocab"]))
             return analysis.Result(
-                title="Red 红",
-                analysis="Contrast 对比",
-                existing_tag_ids=[],
-                proposed_new_tags=[
-                    analysis.Term(
-                        term="Contrast",
-                        chinese="对比",
-                        definition="Difference 差异",
-                        kind="color",
-                    )
-                ],
+                analysis="Contrast",
+                tags=["Contrast"],
             )
 
         with patch.object(analysis, "request", side_effect=reply), self.client:
@@ -347,7 +548,10 @@ class Atlas(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(seen, [0, 1])
             self.assertEqual(len(self.state()["vocabulary"]), 1)
-            self.assertIn("Contrast", (self.catalog / "interior-design.md").read_text())
+            images = self.state()["images"]
+            self.assertTrue(all(p["analysis_text"] == "Contrast" for p in images))
+            self.assertTrue(all("title" not in p for p in images))
+            self.assertTrue(all(len(p["tag_ids"]) == 1 for p in images))
 
     def test_on_demand_worker_finishes_current_image_only(self):
         self.assert_current_analysis_finishes(from_dock=False)
@@ -367,10 +571,8 @@ class Atlas(unittest.TestCase):
             if not finish.wait(timeout=3):
                 raise RuntimeError("Test timed out.")
             return analysis.Result(
-                title="Red",
                 analysis="Contrast",
-                existing_tag_ids=[],
-                proposed_new_tags=[],
+                tags=[],
             )
 
         with (
@@ -423,22 +625,46 @@ class Atlas(unittest.TestCase):
         self.assertEqual(self.client.get("/api/image/" + key).content, self.data)
 
     def test_provider_payloads(self):
-        content = json.dumps(
-            {
-                "title": "Red 红",
-                "analysis": "Warm red 暖红",
-                "existing_tag_ids": [],
-                "proposed_new_tags": [],
-            }
+        collection = "Lighting Design"
+        self.post("category", name=collection)
+        category = next(
+            c["id"] for c in self.state()["categories"] if c["name"] == collection
         )
+        description = (
+            "A warm wash of light traces the ceiling edge and makes it read as a separate plane. "
+            "Light across the wall reveals the grain of its surface. "
+            "A darker background keeps attention on the illuminated foreground."
+        )
+        names = [
+            "Indirect Lighting",
+            "Warm Lighting",
+            "Wall Washing",
+            "Grazing Light",
+            "Textured Surfaces",
+            "Tonal Contrast",
+            "Visual Hierarchy",
+            "Layered Lighting",
+        ]
+        content = json.dumps({"analysis": description, "tags": names})
 
         def transport(req):
             if req.method == "GET":
                 return httpx.Response(200, json={"id": "test"})
             self.assertNotIn(b"fake-private", req.content)
             self.assertNotIn(b"Test [x]", req.content)
-            self.assertIn(b"#FF0000", req.content)
-            if req.url.path == "/v1/responses":
+            openai = req.url.path == "/v1/responses"
+            body = json.loads(req.content)
+            parts = body["input" if openai else "messages"][0]["content"]
+            prompt = parts[0 if openai else 1]["text"]
+            _, context = prompt.rsplit("\nData: ", 1)
+            self.assertEqual(
+                json.loads(context),
+                {
+                    "collection": collection,
+                    "vocabulary": [] if openai else sorted(names),
+                },
+            )
+            if openai:
                 return httpx.Response(
                     200,
                     json={
@@ -461,13 +687,19 @@ class Atlas(unittest.TestCase):
             ),
         ):
             for provider in ("OPENAI", "ANTHROPIC"):
-                self.upload()
+                self.upload(category=category)
                 self.configure(provider=provider, model=server.cfg[provider + "_MODEL"])
                 self.post("test")
                 server.process()
                 self.assertEqual(
-                    self.state()["images"][0]["analysis_provider"], provider
+                    self.state()["images"][0]["analysis_status"], "completed"
                 )
+        snapshot = self.state()
+        self.assertEqual([tag["term"] for tag in snapshot["vocabulary"]], sorted(names))
+        expected_ids = {tag["tag_id"] for tag in snapshot["vocabulary"]}
+        for photo in snapshot["images"]:
+            self.assertEqual(photo["analysis_text"], description)
+            self.assertEqual(set(photo["tag_ids"]), expected_ids)
 
 
 class DesktopShutdown(unittest.IsolatedAsyncioTestCase):

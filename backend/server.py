@@ -32,13 +32,13 @@ from .library import (
     atomic,
     check,
     edit_term,
+    image_tag_ids,
     move_file,
-    now,
+    normalize,
     one,
     relative,
     set_tags,
     tags,
-    uid,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -184,13 +184,14 @@ def current():
     return lib
 
 
-def refresh(obsolete=None):
-    global warning
-    try:
-        current().catalogs(obsolete)
-        warning = ""
-    except storage_errors:
-        warning = "Changes saved. Catalog update failed. Check disk access and rebuild in Settings."
+def save_analysis_tags(db, key, names, vocabulary):
+    known_ids = {tag["normalized"]: tag["tag_id"] for tag in vocabulary}
+    ids = image_tag_ids(db, key)
+    ids.extend(
+        known_ids.get(normalize(name)) or add_term(db, name)
+        for name in names
+    )
+    set_tags(db, key, ids)
 
 
 def process():
@@ -205,20 +206,11 @@ def process():
         with library.transaction() as (db, _):
             row = db.execute(
                 SELECT
-                + " WHERE analysis_status='pending' AND deleted_at IS NULL ORDER BY imported_at LIMIT 1"
+                + " WHERE analysis_status='pending' AND trash.image_id IS NULL ORDER BY imported_at LIMIT 1"
             ).fetchone()
             if not row:
                 return False
             key = row["image_id"]
-            vocab = [
-                {k: v for k, v in t.items() if k not in ("normalized", "created_at")}
-                for t in tags(db)
-            ]
-            for t in vocab:
-                t["aliases"] = json.loads(t.pop("aliases_json"))
-            category = one(
-                db, "SELECT name FROM categories WHERE id=?", row["category_id"]
-            )["name"]
             db.execute(
                 "UPDATE images SET analysis_status='processing' WHERE image_id=?",
                 (key,),
@@ -226,43 +218,36 @@ def process():
         busy = True
     try:
         try:
-            with lock, library.connect() as db:
-                latest = one(db, SELECT + " WHERE image_id=?", key)
+            with lock:
+                with library.connect() as db:
+                    latest = one(db, SELECT + " WHERE image_id=?", key)
+                    category = one(
+                        db, "SELECT name FROM categories WHERE id=?", latest["category_id"]
+                    )["name"]
+                    vocabulary = tags(db)
+                if latest["trashed"] or not enabled() or (
+                    browser_sessions is not None
+                    and not browser_sessions.can_start_analysis()
+                ):
+                    with library.transaction() as (db, _):
+                        db.execute(
+                            "UPDATE images SET analysis_status='pending' WHERE image_id=?",
+                            (key,),
+                        )
+                    return False
                 data = library.path(relative(latest)).read_bytes()
-            if (
-                browser_sessions is not None
-                and not browser_sessions.can_start_analysis()
-            ):
-                # The session ended while we were preparing the image.
-                # Put it back since no provider request has been made.
-                with lock, library.transaction() as (db, _):
-                    db.execute(
-                        "UPDATE images SET analysis_status='pending' WHERE image_id=?",
-                        (key,),
-                    )
-                return False
             result = analysis.request(
                 settings,
                 data=data,
                 category=category,
-                palette=json.loads(row["palette_json"]),
-                vocab=vocab,
+                vocab=[tag["term"] for tag in vocabulary],
             )
-            provider = settings["ACTIVE_PROVIDER"]
             with lock, library.transaction() as (db, _):
-                image = one(db, "SELECT tag_ids_json FROM images WHERE image_id=?", key)
-                ids = result.existing_tag_ids + [
-                    add_term(db, t) for t in result.proposed_new_tags
-                ]
-                set_tags(db, key, json.loads(image["tag_ids_json"]) + ids)
+                save_analysis_tags(db, key, result.tags, vocabulary)
                 db.execute(
-                    "UPDATE images SET analysis_status='completed',title=?,analysis_text=?,analysis_provider=?,analysis_model=?,analyzed_at=?,analysis_error=NULL WHERE image_id=?",
+                    "UPDATE images SET analysis_status='completed',analysis_text=?,analysis_error=NULL WHERE image_id=?",
                     (
-                        result.title,
                         result.analysis,
-                        provider,
-                        settings[provider + "_MODEL"],
-                        now(),
                         key,
                     ),
                 )
@@ -275,26 +260,27 @@ def process():
     finally:
         with lock:
             busy = False
-            refresh()
     return True
 
 
 def worker():
+    global warning
     while not stop.is_set():
         wake.wait()
         wake.clear()
         try:
             while not stop.is_set() and process():
-                pass
+                with lock:
+                    warning = ""
         except storage_errors:
-            global warning
-            warning = "Analysis paused. Check library access and reconnect."
+            with lock:
+                warning = "Analysis paused. Check library access and reopen the library."
 
 
 @asynccontextmanager
 async def lifespan(app):
-    global lib, issue
-    lib, issue = None, ""
+    global lib, issue, warning
+    lib, issue, warning = None, "", ""
     try:
         path = library_path()
         check(not path.is_symlink(), "Use a real folder for data/library.")
@@ -449,18 +435,61 @@ def choose(req: Open):
         wake.set()
 
 
-class Settings(Strict):
+MODEL_ID = r"^[a-zA-Z0-9_-][a-zA-Z0-9._:-]{0,239}$"
+
+
+class ProviderKey(Strict):
     provider: Literal["OPENAI", "ANTHROPIC"]
-    model: str = Field(pattern=r"^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,119}$")
     key: str = Field(default="", max_length=512)
+
+
+class ModelRequest(ProviderKey):
+    model: str = Field(pattern=MODEL_ID)
+
+
+class Settings(ModelRequest):
     delete: bool = False
     enabled: bool
+
+
+def validate_provider_key(key):
+    check(not key or re.fullmatch("[!-~]{8,512}", key), "Enter a valid key.")
+
+
+def request_key(req):
+    validate_provider_key(req.key)
+    with lock:
+        key = req.key or cfg[req.provider + "_API_KEY"]
+    check(key, "Enter an API key for this provider.")
+    return key
+
+
+@app.post("/api/models")
+def provider_models(req: ProviderKey):
+    key = request_key(req)
+    try:
+        return {"models": analysis.list_models(req.provider, key)}
+    except analysis_errors:
+        raise Problem(
+            "Model list unavailable. Check the API key and connection."
+        ) from None
+
+
+@app.post("/api/models/estimate")
+def estimate_model(req: ModelRequest):
+    key = request_key(req)
+    try:
+        return {"input_tokens": analysis.count_sample(req.provider, key, req.model)}
+    except analysis_errors:
+        raise Problem(
+            "Sample token count unavailable for this model or API key."
+        ) from None
 
 
 @app.post("/api/settings")
 def settings(s: Settings):
     with lock:
-        check(not s.key or re.fullmatch("[!-~]{8,512}", s.key), "Enter a valid key.")
+        validate_provider_key(s.key)
         p = s.provider
         persist(
             ACTIVE_PROVIDER=p,
@@ -470,6 +499,21 @@ def settings(s: Settings):
                 p + "_API_KEY": "" if s.delete else s.key or cfg[p + "_API_KEY"],
             },
         )
+        wake.set()
+
+
+class AnalysisStatus(Strict):
+    enabled: bool
+
+
+@app.post("/api/analysis-status")
+def set_analysis_status(req: AnalysisStatus):
+    with lock:
+        check(
+            not req.enabled or cfg[cfg["ACTIVE_PROVIDER"] + "_API_KEY"],
+            "Save an API key before resuming analysis.",
+        )
+        persist(ENABLED=req.enabled)
         wake.set()
 
 
@@ -494,12 +538,6 @@ def export():
         )
 
 
-@app.post("/api/rebuild")
-def rebuild():
-    with lock:
-        refresh()
-
-
 @app.get("/api/image/{key}")
 def image(key: str):
     with lock, current().connect() as db:
@@ -515,8 +553,8 @@ def image(key: str):
 def upload(
     files: list[UploadFile],
     category: int = Form(),
-    separate: bool = Form(False),
     source: str = Form(""),
+    atomic_batch: bool = Form(False),
 ):
     if source:
         u = urlsplit(source)
@@ -528,31 +566,38 @@ def upload(
             and not re.search(r'[\s<>"\\]', source),
             "Use a valid HTTP or HTTPS source URL.",
         )
-    group = uid()
     results = []
     with lock:
         library = current()
-        for i, file in enumerate(files):
-            try:
-                with library.transaction() as (db, undo):
-                    key = library.save(
-                        db,
-                        undo,
-                        file.file.read(LIMIT + 1),
-                        re.split(r"[/\\]", file.filename or "Image")[-1][:255],
-                        category,
-                        uid() if separate else group,
-                        0 if separate else i,
-                        source,
+
+        def save_one(db, undo, file):
+            return library.save(
+                db,
+                undo,
+                file.file.read(LIMIT + 1),
+                category,
+                source,
+            )
+
+        if atomic_batch:
+            with library.transaction() as (db, undo):
+                for i, file in enumerate(files):
+                    try:
+                        results.append({"id": save_one(db, undo, file)})
+                    except Problem as e:
+                        raise Problem(f"Image {i + 1}: {e}") from e
+        else:
+            for file in files:
+                try:
+                    with library.transaction() as (db, undo):
+                        key = save_one(db, undo, file)
+                    results.append({"id": key})
+                except Problem as e:
+                    results.append({"error": str(e)})
+                except storage_errors:
+                    results.append(
+                        {"error": "Save failed. Check category and disk access."}
                     )
-                results.append({"id": key})
-            except Problem as e:
-                results.append({"error": str(e)})
-            except storage_errors:
-                results.append(
-                    {"error": "Save failed. Check category and disk access."}
-                )
-        refresh()
         wake.set()
     return results
 
@@ -568,13 +613,12 @@ def category(req: Category):
     with lock:
         check(req.name or req.confirm, "Confirm category deletion.")
         with current().transaction() as (db, undo):
-            old = current().category(db, undo, req.id, req.name)
-        refresh(old)
+            current().category(db, undo, req.id, req.name)
 
 
 class Edit(Strict):
     ids: list[str] = Field(min_length=1)
-    action: Literal["move", "favorite", "trash", "restore", "erase", "analyze", "tags"]
+    action: Literal["move", "trash", "restore", "erase", "analyze", "tags"]
     category: int | None = None
     tags: list[str] = Field(default_factory=list)
     confirm: bool = False
@@ -589,23 +633,15 @@ def edit(req: Edit):
                 row = one(db, SELECT + " WHERE image_id=?", key)
                 match req.action:
                     case "move":
-                        current().move(db, undo, key, req.category)
+                        current().move(db, undo, row, req.category)
                     case "tags":
                         set_tags(db, key, req.tags)
-                    case "favorite":
-                        db.execute(
-                            "UPDATE images SET favorite=1-favorite WHERE image_id=?",
-                            (key,),
-                        )
                     case "trash" | "restore":
-                        db.execute(
-                            "UPDATE images SET deleted_at=? WHERE image_id=?",
-                            (now() if req.action == "trash" else None, key),
-                        )
+                        current().set_trashed(db, undo, row, req.action == "trash")
                     case "erase":
                         check(
                             req.confirm
-                            and row["deleted_at"]
+                            and row["trashed"]
                             and row["analysis_status"] != "processing",
                             "Confirm deletion from Trash after analysis finishes.",
                         )
@@ -624,22 +660,24 @@ def edit(req: Edit):
                         check(
                             row["analysis_status"]
                             in ("pending", "failed", "interrupted")
-                            and not row["deleted_at"],
+                            and not row["trashed"],
                             "Already analyzed or processing.",
                         )
                         db.execute(
                             "UPDATE images SET analysis_status='pending',analysis_error=NULL WHERE image_id=?",
                             (key,),
                         )
+        cleanup_failed = False
         for path in remove:
             try:
                 path.unlink()
             except OSError:
-                raise Problem(
-                    "Record removed but the .deleting file needs manual recovery. See README."
-                ) from None
-        refresh()
+                cleanup_failed = True
         wake.set()
+        check(
+            not cleanup_failed,
+            "Records removed. Check the library's trash folder for remaining .deleting files.",
+        )
 
 
 class Vocabulary(Strict):
@@ -655,7 +693,6 @@ def vocabulary(req: Vocabulary):
         check(req.action == "rename" or req.confirm, "Confirm this vocabulary change.")
         with current().transaction() as (db, _):
             edit_term(db, req.id, req.action, req.value)
-        refresh()
 
 
 app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True, check_dir=False))

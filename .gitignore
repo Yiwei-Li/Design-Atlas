@@ -11,3 +11,4 @@ dist/
 images/
 catalog/
 .ruff_cache/
+/reference/

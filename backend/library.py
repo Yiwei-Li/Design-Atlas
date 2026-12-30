@@ -14,25 +14,44 @@ from uuid import uuid4
 
 from PIL import Image, ImageOps
 
-SCHEMA = """
+IMAGE_SCHEMA = """
+CREATE TABLE images(image_id TEXT PRIMARY KEY,
+ category_id INTEGER REFERENCES categories(id) NOT NULL, file_ext TEXT CHECK(file_ext IN ('jpg','png','webp')),
+ imported_at TEXT, source_url TEXT, analysis_text TEXT,
+ palette_json TEXT CHECK(json_type(palette_json)='array'),
+ analysis_status TEXT DEFAULT 'pending' CHECK(analysis_status IN ('pending','processing','completed','failed','interrupted')),
+ analysis_error TEXT)
+"""
+TRASH_SCHEMA = """
+CREATE TABLE trash(image_id TEXT PRIMARY KEY NOT NULL REFERENCES images(image_id) ON DELETE CASCADE)
+"""
+IMAGE_TAGS_SCHEMA = """
+CREATE TABLE image_tags(
+ image_id TEXT NOT NULL REFERENCES images(image_id) ON DELETE CASCADE,
+ tag_id TEXT NOT NULL REFERENCES vocabulary(tag_id) ON DELETE CASCADE,
+ PRIMARY KEY(image_id, tag_id))
+"""
+IMAGE_INDEX = "CREATE INDEX by_category ON images(category_id)"
+TAG_INDEX = "CREATE INDEX by_tag ON image_tags(tag_id)"
+SCHEMA = f"""
 BEGIN;
 CREATE TABLE categories(id INTEGER PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE,
  slug TEXT UNIQUE COLLATE NOCASE, created_at TEXT);
 CREATE TABLE vocabulary(tag_id TEXT PRIMARY KEY, term TEXT, normalized TEXT UNIQUE,
- chinese TEXT, definition TEXT, kind TEXT, aliases_json TEXT CHECK(json_type(aliases_json)='array'), created_at TEXT);
-CREATE TABLE images(image_id TEXT PRIMARY KEY, upload_id TEXT, upload_order INTEGER,
- category_id INTEGER REFERENCES categories(id) NOT NULL, file_ext TEXT CHECK(file_ext IN ('jpg','png','webp')),
- original_filename TEXT, imported_at TEXT, favorite INTEGER DEFAULT 0, source_url TEXT,
- title TEXT, analysis_text TEXT, palette_json TEXT CHECK(json_type(palette_json)='array'),
- tag_ids_json TEXT DEFAULT '[]' CHECK(json_type(tag_ids_json)='array'),
- analysis_status TEXT DEFAULT 'pending' CHECK(analysis_status IN ('pending','processing','completed','failed','interrupted')),
- analysis_error TEXT, analysis_provider TEXT, analysis_model TEXT, analyzed_at TEXT, deleted_at TEXT);
-CREATE INDEX grouped ON images(upload_id,upload_order);
-CREATE INDEX by_category ON images(category_id);
-PRAGMA user_version=1;
+ definition TEXT, kind TEXT, created_at TEXT);
+{IMAGE_SCHEMA};
+{TRASH_SCHEMA};
+{IMAGE_TAGS_SCHEMA};
+{IMAGE_INDEX};
+{TAG_INDEX};
+PRAGMA user_version=3;
 """
-SELECT = "SELECT images.*,slug FROM images JOIN categories ON category_id=categories.id"
-LIMIT = 32 * 1024 * 1024
+SELECT = (
+    "SELECT images.*, slug, trash.image_id IS NOT NULL AS trashed "
+    "FROM images JOIN categories ON category_id=categories.id "
+    "LEFT JOIN trash USING (image_id)"
+)
+LIMIT = 16 * 1024 * 1024
 
 
 class Problem(Exception):
@@ -101,7 +120,8 @@ def relative(r):
         and r["file_ext"] in ("jpg", "png", "webp"),
         "Unsafe library record.",
     )
-    return f"images/{r['slug']}/{r['image_id']}.{r['file_ext']}"
+    folder = "trash" if r.get("trashed") else f"images/{r['slug']}"
+    return f"{folder}/{r['image_id']}.{r['file_ext']}"
 
 
 def picture(data, size):
@@ -121,7 +141,7 @@ def picture(data, size):
 
 
 def palette(data):
-    check(len(data) <= LIMIT, "Maximum file size is 32 MB.")
+    check(len(data) <= LIMIT, "Maximum file size is 16 MB.")
     try:
         ext, img = picture(data, 180)
     except Problem:
@@ -152,92 +172,63 @@ def tags(db):
     return rows(db, "SELECT * FROM vocabulary ORDER BY term COLLATE NOCASE")
 
 
-def add_term(db, t):
-    names = {normalize(n) for n in [t.term, *t.aliases]}
-    check(all(names), "Invalid term.")
-    hits = {
-        r["tag_id"]
-        for r in tags(db)
-        if names.intersection(
-            [r["normalized"], *map(normalize, json.loads(r["aliases_json"]))]
-        )
-    }
-    check(len(hits) <= 1, "Ambiguous aliases.")
-    if hits:
-        return hits.pop()
+def add_term(db, term):
+    n = normalize(term)
+    check(n, "Invalid term.")
+    existing = db.execute(
+        "SELECT tag_id FROM vocabulary WHERE normalized=?", (n,)
+    ).fetchone()
+    if existing:
+        return existing[0]
     key = uid()
     db.execute(
-        "INSERT INTO vocabulary VALUES(?,?,?,?,?,?,?,?)",
-        (
-            key,
-            t.term,
-            normalize(t.term),
-            t.chinese,
-            t.definition,
-            t.kind,
-            json.dumps(t.aliases),
-            now(),
-        ),
+        "INSERT INTO vocabulary(tag_id,term,normalized,definition,kind,created_at) "
+        "VALUES(?,?,?,'','',?)",
+        (key, term, n, now()),
     )
     return key
 
 
 def set_tags(db, key, ids):
     check(set(ids) <= {r["tag_id"] for r in tags(db)}, "Unknown vocabulary ID.")
-    db.execute(
-        "UPDATE images SET tag_ids_json=? WHERE image_id=?",
-        (json.dumps(list(dict.fromkeys(ids))), key),
+    db.execute("DELETE FROM image_tags WHERE image_id=?", (key,))
+    db.executemany(
+        "INSERT INTO image_tags(image_id,tag_id) VALUES(?,?)",
+        ((key, tag) for tag in dict.fromkeys(ids)),
     )
 
 
+def image_tag_ids(db, key):
+    return [
+        row[0]
+        for row in db.execute("SELECT tag_id FROM image_tags WHERE image_id=?", (key,))
+    ]
+
+
 def edit_term(db, key, action, value):
-    old = one(db, "SELECT * FROM vocabulary WHERE tag_id=?", key)
+    one(db, "SELECT tag_id FROM vocabulary WHERE tag_id=?", key)
     if action == "rename":
         n = normalize(value)
         check(
             n
             and len(value) <= 100
-            and not any(
-                r["tag_id"] != key
-                and n
-                in [r["normalized"], *map(normalize, json.loads(r["aliases_json"]))]
-                for r in tags(db)
-            ),
+            and not db.execute(
+                "SELECT 1 FROM vocabulary WHERE normalized=? AND tag_id<>?", (n, key)
+            ).fetchone(),
             "Invalid or duplicate name.",
         )
-        aliases = json.loads(old["aliases_json"])
-        if n != old["normalized"]:
-            aliases.append(old["term"])
         db.execute(
-            "UPDATE vocabulary SET term=?,normalized=?,aliases_json=? WHERE tag_id=?",
-            (value, n, json.dumps([a for a in aliases if normalize(a) != n]), key),
+            "UPDATE vocabulary SET term=?,normalized=? WHERE tag_id=?",
+            (value, n, key),
         )
         return
     if action == "merge":
         check(key != value, "Choose a different term.")
-        target = one(db, "SELECT * FROM vocabulary WHERE tag_id=?", value)
-        aliases = (
-            json.loads(target["aliases_json"])
-            + [old["term"]]
-            + json.loads(old["aliases_json"])
-        )
+        one(db, "SELECT tag_id FROM vocabulary WHERE tag_id=?", value)
         db.execute(
-            "UPDATE vocabulary SET aliases_json=? WHERE tag_id=?",
-            (json.dumps(aliases), value),
-        )
-    for r in rows(
-        db,
-        "SELECT * FROM images WHERE ? IN (SELECT value FROM json_each(tag_ids_json))",
-        (key,),
-    ):
-        set_tags(
-            db,
-            r["image_id"],
-            [
-                v if v != key else value
-                for v in json.loads(r["tag_ids_json"])
-                if v != key or action == "merge"
-            ],
+            "INSERT OR IGNORE INTO image_tags(image_id,tag_id) "
+            "SELECT image_id, ? FROM image_tags WHERE tag_id=?",
+            (value, key),
         )
     db.execute("DELETE FROM vocabulary WHERE tag_id=?", (key,))
 
@@ -275,6 +266,7 @@ class Library:
             )
             self.root.mkdir(exist_ok=True, mode=0o700)
             (self.root / "images").mkdir()
+            (self.root / "trash").mkdir()
             self.db.touch(exist_ok=False)
             with closing(sqlite3.connect(self.db)) as db, db:
                 db.execute("PRAGMA foreign_keys=ON")
@@ -290,11 +282,15 @@ class Library:
             "Database unavailable. Reconnect the drive or open the folder containing design_atlas.db.",
         )
         self.identity = self.db.stat()
-        with self.transaction() as (db, _):
-            check(
-                db.execute("PRAGMA user_version").fetchone()[0] == 1,
-                "Unsupported library version.",
-            )
+        with self.transaction() as (db, undo):
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            check(version in (1, 2, 3), "Unsupported library version.")
+            if version == 1:
+                self.upgrade(db, undo)
+            if version < 3:
+                db.execute("ALTER TABLE vocabulary DROP COLUMN chinese")
+                db.execute("ALTER TABLE vocabulary DROP COLUMN aliases_json")
+                db.execute("PRAGMA user_version=3")
             expected = {relative(r) for r in rows(db, SELECT)}
             folders = {r["slug"] for r in rows(db, "SELECT slug FROM categories")}
             check(
@@ -328,16 +324,52 @@ class Library:
                             "NFC", file.relative_to(self.root).as_posix()
                         )
                     )
+            for file in self.path("trash").iterdir():
+                if file.name == ".DS_Store":
+                    continue
+                check(file.is_file() and not file.is_symlink(), "Unsafe file in Trash.")
+                actual.add(file.relative_to(self.root).as_posix())
             check(
                 not folders and expected == actual,
                 "Repair library and reconnect. First mismatch: "
                 + next(iter((expected ^ actual) | folders), ""),
             )
-            self.path("catalog").mkdir(exist_ok=True)
             db.execute(
                 "UPDATE images SET analysis_status='interrupted' WHERE analysis_status='processing'"
             )
-        self.catalogs()
+
+    def upgrade(self, db, undo):
+        folder = self.path("trash")
+        if not folder.exists():
+            folder.mkdir()
+            undo.callback(folder.rmdir)
+        check(folder.is_dir(), "Trash folder unavailable.")
+        db.execute("ALTER TABLE images RENAME TO legacy_images")
+        db.execute(IMAGE_SCHEMA)
+        retained = (
+            "image_id,category_id,file_ext,imported_at,source_url,analysis_text,"
+            "palette_json,analysis_status,analysis_error"
+        )
+        db.execute(f"INSERT INTO images({retained}) SELECT {retained} FROM legacy_images")
+        db.execute(IMAGE_TAGS_SCHEMA)
+        db.execute(
+            "INSERT INTO image_tags(image_id,tag_id) "
+            "SELECT DISTINCT image_id, value FROM legacy_images JOIN json_each(tag_ids_json)"
+        )
+        db.execute(TRASH_SCHEMA)
+        db.execute(
+            "INSERT INTO trash SELECT image_id FROM legacy_images WHERE deleted_at IS NOT NULL"
+        )
+        for row in rows(db, SELECT + " WHERE trashed"):
+            src = self.path(relative(dict(row, trashed=False)))
+            dst = self.path(relative(row))
+            # A prior process can exit after the rename but before the SQL commit.
+            if src.exists() or not dst.is_file():
+                self.move_original(src, dst, undo)
+        db.execute("DROP TABLE legacy_images")
+        db.execute(IMAGE_INDEX)
+        db.execute(TAG_INDEX)
+        db.execute("PRAGMA user_version=2")
 
     def path(self, rel):
         p = self.root / rel
@@ -392,7 +424,7 @@ class Library:
             folder.rmdir()
             undo.callback(folder.mkdir)
             db.execute("DELETE FROM categories WHERE id=?", (key,))
-            return old
+            return
         slug = slugify(name)
         if old != slug:
             check(
@@ -402,10 +434,6 @@ class Library:
                 "That category name or folder is already in use.",
             )
             dst = self.path("images/" + slug)
-            check(
-                not os.path.lexists(self.path("catalog/" + slug + ".md")),
-                "Catalog already exists.",
-            )
             if old:
                 src = self.path("images/" + old)
                 check(src.is_dir(), "Category folder unavailable.")
@@ -423,21 +451,16 @@ class Library:
                 "INSERT INTO categories(name,slug,created_at) VALUES(?,?,?)",
                 (name, slug, now()),
             )
-        if old != slug:
-            return old
 
-    def save(self, db, undo, data, filename, category, group, order, source):
+    def save(self, db, undo, data, category, source):
         ext, colors = palette(data)
         key = uid()
         db.execute(
-            "INSERT INTO images(image_id,upload_id,upload_order,category_id,file_ext,original_filename,imported_at,source_url,palette_json) VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO images(image_id,category_id,file_ext,imported_at,source_url,palette_json) VALUES(?,?,?,?,?,?)",
             (
                 key,
-                group,
-                order,
                 category,
                 ext,
-                filename,
                 now(),
                 source,
                 json.dumps(colors),
@@ -451,16 +474,20 @@ class Library:
             os.fsync(f.fileno())
         return key
 
-    def move(self, db, undo, key, category):
-        r = one(db, SELECT + " WHERE image_id=?", key)
+    def move_original(self, src, dst, undo):
+        check(src.is_file(), "Original missing.")
+        move_file(src, dst)
+        undo.callback(move_file, dst, src)
+
+    def move(self, db, undo, r, category):
+        check(not r["trashed"], "Restore this image before moving it.")
         if r["category_id"] == category:
             return
         slug = one(db, "SELECT slug FROM categories WHERE id=?", category)["slug"]
         src = self.path(relative(r))
         dst = self.path(relative(dict(r, slug=slug)))
-        check(src.is_file(), "Original missing.")
-        move_file(src, dst)
-        undo.callback(move_file, dst, src)
+        self.move_original(src, dst, undo)
+        key = r["image_id"]
         db.execute("UPDATE images SET category_id=? WHERE image_id=?", (category, key))
         check(
             dst.is_file()
@@ -470,13 +497,25 @@ class Library:
             "Move verification failed.",
         )
 
+    def set_trashed(self, db, undo, row, trashed):
+        if bool(row["trashed"]) == trashed:
+            return
+        src = self.path(relative(row))
+        dst = self.path(relative(dict(row, trashed=trashed)))
+        self.move_original(src, dst, undo)
+        if trashed:
+            db.execute("INSERT INTO trash(image_id) VALUES(?)", (row["image_id"],))
+        else:
+            db.execute("DELETE FROM trash WHERE image_id=?", (row["image_id"],))
+
     def snapshot(self, tag=None):
         check(self.path("images").is_dir(), "Images folder unavailable.")
         with self.connect() as db:
             query = (
                 SELECT
                 + (
-                    " WHERE ? IN (SELECT value FROM json_each(tag_ids_json))"
+                    " WHERE EXISTS (SELECT 1 FROM image_tags "
+                    "WHERE image_tags.image_id=images.image_id AND tag_id=?)"
                     if tag
                     else ""
                 )
@@ -484,8 +523,17 @@ class Library:
             )
             images = rows(db, query, (tag,) if tag else ())
             vocab = tags(db)
+            links = {r["image_id"]: [] for r in images}
+            for image_id, tag_id in db.execute(
+                "SELECT image_id,tag_id FROM image_tags JOIN vocabulary USING(tag_id) "
+                "ORDER BY vocabulary.term COLLATE NOCASE"
+            ):
+                if image_id in links:
+                    links[image_id].append(tag_id)
             for r in images:
                 r["path"] = relative(r)
+                r["trashed"] = bool(r["trashed"])
+                r["tag_ids"] = links[r["image_id"]]
             for r in images + vocab:
                 for k in list(r):
                     if k.endswith("_json"):
@@ -495,56 +543,3 @@ class Library:
                 "vocabulary": vocab,
                 "categories": rows(db, "SELECT * FROM categories ORDER BY id"),
             }
-
-    def catalogs(self, obsolete=None):
-        data = self.snapshot()
-        self.path("catalog").mkdir(exist_ok=True)
-
-        def write(slug, lines):
-            path = self.path("catalog/" + slug + ".md")
-            text = "\n\n".join(lines) + "\n"
-            if not path.exists() or path.read_bytes() != text.encode():
-                atomic(path, text)
-
-        def esc(text):
-            return re.sub(
-                r"([\\`*_{}\[\]()<>#+!|~&-])", r"\\\1", " ".join((text or "").split())
-            )
-
-        terms = {}
-        lines = ["# Vocabulary"]
-        for t in data["vocabulary"]:
-            terms[t["tag_id"]] = esc(t["term"])
-            lines.extend(
-                [
-                    "## " + esc(t["term"]) + " · " + esc(t["chinese"]),
-                    esc(t["kind"]),
-                    esc(t["definition"]),
-                    "Aliases: " + esc(", ".join(t["aliases"])),
-                ]
-            )
-        write("vocabulary", lines)
-        for c in data["categories"]:
-            lines = ["# " + esc(c["name"])]
-            groups = {}
-            for r in data["images"]:
-                if not r["deleted_at"] and r["category_id"] == c["id"]:
-                    groups.setdefault(r["upload_id"], []).append(r)
-            for group, items in groups.items():
-                lines.append("## Upload " + group)
-                for r in sorted(items, key=lambda i: i["upload_order"]):
-                    lines.extend(
-                        [
-                            "### " + esc(r["title"] or r["original_filename"]),
-                            f"Image {r['image_id']} · {r['imported_at']} · Favorite: {'yes' if r['favorite'] else 'no'}",
-                            f"![Image](../{r['path']})",
-                            "Tags: " + ", ".join(terms[t] for t in r["tag_ids"]),
-                            "Palette: " + " ".join(r["palette"]),
-                        ]
-                    )
-                    if r["source_url"]:
-                        lines.append("Source: <" + r["source_url"] + ">")
-                    lines.append(esc(r["analysis_text"] or r["analysis_status"]))
-            write(c["slug"], lines)
-        if obsolete:
-            self.path("catalog/" + obsolete + ".md").unlink(missing_ok=True)

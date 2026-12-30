@@ -1,10 +1,13 @@
-import { useEffect, useState, useRef, ReactNode, DragEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useRef,
+  type DragEvent,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
-  LibraryBig,
-  BookOpen,
-  SwatchBook,
-  Heart,
   Settings,
   Plus,
   Trash2,
@@ -21,127 +24,59 @@ import {
   Upload,
   CheckSquare,
   ArrowDownUp,
+  Pencil,
 } from "lucide-react";
+import {
+  Album,
+  ImagePage,
+  Modal,
+  from,
+  internalDrag,
+  reducedMotionQuery,
+  type Origin,
+} from "./canvas";
+import { api, message } from "./api";
+import { listenForImagePaste } from "./clipboard";
+import { photo, type Photo } from "./images";
+import { Preferences, type AnalysisSettingsState } from "./preferences";
 import "./style.css";
 
 type Cat = { id: number; name: string };
 type Tag = {
   tag_id: string;
   term: string;
-  chinese: string;
   definition: string;
   kind: string;
-  aliases: string[];
 };
-type Photo = {
-  image_id: string;
-  upload_id: string;
-  upload_order: number;
-  category_id: number;
-  original_filename: string;
-  imported_at: string;
-  source_url: string;
-  title: string;
-  favorite: number;
-  deleted_at: string;
-  analysis_text: string;
-  analysis_status: string;
-  analysis_error: string;
-  palette: string[];
-  tag_ids: string[];
-};
-type State = {
+type State = AnalysisSettingsState & {
   opened: boolean;
-  path: string;
   issue: string;
   warning: string;
-  enabled: boolean;
-  ready: boolean;
-  active: string;
-  providers: Record<string, { model: string; suffix: string }>;
   categories: Cat[];
   images: Photo[];
   vocabulary: Tag[];
 };
-type Result = { id?: string; error?: string };
-const nav = {
-  Library: LibraryBig,
-  Vocabulary: BookOpen,
-  Colors: SwatchBook,
-  Favorites: Heart,
-  Trash: Trash2,
-  Settings,
-};
-type Page = keyof typeof nav;
-const photo = (p: Photo) => "/api/image/" + p.image_id;
-const label = (p: Photo) => p.title || p.original_filename;
+type Page = "Library" | "Vocabulary";
+type DraftFile = { id: number; file: File };
+type Draft = { category: number; files: DraftFile[]; origin?: Origin };
+type Window = { kind: "Settings" | "Trash" | "Browse"; origin?: Origin };
+type OpenCollection = { id: number; origin: Origin };
+type Detail = { id: string; origin: Origin };
+
+const hasFiles = (event: DragEvent) =>
+  event.dataTransfer.types.includes("Files");
+const tagKinds = [
+  "Style",
+  "Regional influence",
+  "Spatial strategy",
+  "Visual language",
+];
 const date = (p: Photo) =>
   new Date(p.imported_at).toLocaleDateString(undefined, {
     month: "short",
     day: "numeric",
     year: "numeric",
   });
-const message = (e: unknown) =>
-  e instanceof Error ? e.message : "Please try again.";
-async function api(route: string, body?: unknown) {
-  const form = body instanceof FormData;
-  const response = await fetch(
-    "/api/" + route,
-    body === undefined
-      ? {}
-      : {
-          method: "POST",
-          headers: form
-            ? { "X-Atlas": "1" }
-            : { "Content-Type": "application/json", "X-Atlas": "1" },
-          body: form ? body : JSON.stringify(body),
-        },
-  );
-  const result = await response.json();
-  if (!response.ok) throw Error(result.detail || "Request failed.");
-  return result;
-}
-
-function Modal({
-  title,
-  close,
-  children,
-  wide = false,
-}: {
-  title: string;
-  close: () => void;
-  children: ReactNode;
-  wide?: boolean;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    ref.current?.showModal();
-  }, []);
-  return (
-    <dialog
-      ref={ref}
-      className={wide ? "wide" : ""}
-      onCancel={(e) => {
-        e.preventDefault();
-        close();
-      }}
-      onClick={(e) => {
-        if (e.target === ref.current) close();
-      }}
-    >
-      <section>
-        <header>
-          <h2>{title}</h2>
-          <button aria-label="Close" onClick={close}>
-            <X />
-          </button>
-        </header>
-        {children}
-      </section>
-    </dialog>
-  );
-}
-
 function Location({ s, opened }: { s: State; opened: () => Promise<void> }) {
   const [err, error] = useState(""),
     [loading, busy] = useState(false);
@@ -229,152 +164,11 @@ function Welcome({ s, opened }: { s: State; opened: () => Promise<void> }) {
         <section>
           <small>YOUR PERSONAL ARCHIVE</small>
           <h1>Set up your library</h1>
-          <p>
-            Your originals, database and catalogs stay together in this project.
-          </p>
+          <p>Your originals and database stay together in this project.</p>
           {s.issue && <p role="alert">{s.issue}</p>}
           <Location s={s} opened={opened} />
         </section>
       </article>
-    </div>
-  );
-}
-
-function Preferences({
-  s,
-  refresh,
-}: {
-  s: State;
-  refresh: () => Promise<void>;
-}) {
-  const [provider, select] = useState(s.active),
-    [model, setModel] = useState(s.providers[s.active].model),
-    [key, setKey] = useState(""),
-    [enabled, enable] = useState(s.enabled),
-    [status, setStatus] = useState("");
-  const saved = s.providers[provider].suffix;
-  async function perform(route: string, body: unknown, text: string) {
-    setStatus("Working…");
-    try {
-      await api(route, body);
-      setKey("");
-      await refresh();
-      setStatus(text);
-    } catch (e) {
-      setStatus(message(e));
-    }
-  }
-  function save(remove = false) {
-    if (
-      remove &&
-      !confirm(
-        "Delete this local key? This does not revoke it at the provider.",
-      )
-    )
-      return;
-    perform(
-      "settings",
-      { provider, model, key, enabled, delete: remove },
-      remove ? "Local key deleted." : "Settings saved.",
-    );
-  }
-  return (
-    <div className="preferences">
-      <h2>Image analysis</h2>
-      <p>
-        When enabled, all pending and future images (resized copies), their
-        categories, palettes and your complete vocabulary go to the selected
-        provider. API charges are separate from chat subscriptions. An active
-        request can finish after disabling.
-      </p>
-      <div className="row">
-        <label>
-          Provider
-          <select
-            value={provider}
-            onChange={(e) => {
-              select(e.target.value);
-              enable(e.target.value === s.active && s.enabled);
-              setModel(s.providers[e.target.value].model);
-              setKey("");
-              setStatus("");
-            }}
-          >
-            <option value="OPENAI">OpenAI</option>
-            <option value="ANTHROPIC">Claude</option>
-          </select>
-        </label>
-        <label className="grow">
-          Vision model
-          <input value={model} onChange={(e) => setModel(e.target.value)} />
-        </label>
-      </div>
-      <label>
-        API key {saved || "· None saved"}
-        <input
-          type="password"
-          autoComplete="off"
-          placeholder={saved ? "Paste to replace saved key" : "Paste API key"}
-          value={key}
-          onChange={(e) => setKey(e.target.value)}
-        />
-      </label>
-      <label className="row">
-        <input
-          type="checkbox"
-          checked={enabled}
-          onChange={(e) => enable(e.target.checked)}
-        />{" "}
-        Enable automatic analysis
-      </label>
-      <div className="row">
-        <button className="primary" onClick={() => save()}>
-          Save settings
-        </button>
-        <button
-          className="border"
-          disabled={
-            !!key ||
-            provider !== s.active ||
-            s.providers[provider].model !== model ||
-            !saved
-          }
-          onClick={() =>
-            perform("test", {}, "Model accessible. No image was sent.")
-          }
-        >
-          Test connection
-        </button>
-        {saved && <button onClick={() => save(true)}>Delete local key</button>}
-      </div>
-      <p>
-        Save to activate a provider before testing its model access. Deleting a
-        key here doesn’t revoke it with the provider.
-      </p>
-      <output>{status}</output>
-      <hr />
-      <h2>Local data</h2>
-      <p>
-        Library folder <code>{s.path}</code>
-      </p>
-      <hr />
-      <div className="row">
-        <a className="border" href="/api/export" download>
-          Export metadata (JSON)
-        </a>
-        <button
-          className="border"
-          onClick={() =>
-            perform(
-              "rebuild",
-              {},
-              "Rebuild finished. Check for any catalog warnings.",
-            )
-          }
-        >
-          Rebuild catalogs
-        </button>
-      </div>
     </div>
   );
 }
@@ -390,160 +184,203 @@ function Preview({ file }: { file: File }) {
 }
 
 function Importer({
-  files,
-  set,
+  draft,
+  append,
+  remove,
   s,
-  initial,
   close,
   refresh,
+  createCollection,
+  collectionDialogOpen,
 }: {
-  files: File[];
-  set: (f: File[]) => void;
+  draft: Draft;
+  append: (files: File[]) => void;
+  remove: (id: number) => void;
   s: State;
-  initial: number;
   close: () => void;
   refresh: () => Promise<void>;
+  createCollection: (element: HTMLElement) => void;
+  collectionDialogOpen: boolean;
 }) {
-  const [category, choose] = useState(initial),
+  const [selectedCategory, choose] = useState<number>(),
     [source, url] = useState(""),
-    [separate, split] = useState(false),
     [progress, show] = useState(""),
-    [err, error] = useState("");
+    [err, error] = useState(""),
+    [over, setOver] = useState(false);
+  const saving = useRef(false);
+  const category =
+    selectedCategory ??
+    (draft.category || (s.categories.length === 1 ? s.categories[0].id : 0));
+
+  useEffect(() => {
+    if (collectionDialogOpen) return;
+    return listenForImagePaste(
+      append,
+      () => error("Clipboard access is blocked. Try pasting with ⌘V."),
+      () => !saving.current,
+    );
+  }, [append, collectionDialogOpen]);
+
   async function upload() {
+    if (saving.current || !category || !draft.files.length) return;
+    saving.current = true;
     const form = new FormData();
-    files.forEach((f) => form.append("files", f));
+    draft.files.forEach(({ file }) => form.append("files", file));
     form.append("category", String(category));
     form.append("source", source);
-    form.append("separate", String(separate));
+    form.append("atomic_batch", "true");
     show("Uploading…");
     error("");
     try {
-      const results = await new Promise<Result[]>((resolve, reject) => {
+      await new Promise<void>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open("POST", "/api/import");
         xhr.setRequestHeader("X-Atlas", "1");
         xhr.responseType = "json";
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable)
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable) {
             show(
-              e.loaded === e.total
+              event.loaded === event.total
                 ? "Saving originals…"
-                : Math.floor((100 * e.loaded) / e.total) + "%",
+                : Math.floor((100 * event.loaded) / event.total) + "%",
             );
+          }
         };
         xhr.onload = () =>
           xhr.status === 200
-            ? resolve(xhr.response)
+            ? resolve()
             : reject(Error(xhr.response?.detail || "Import failed."));
         xhr.onerror = () =>
-          reject(Error("Connection lost. Check the library before retrying."));
+          reject(
+            Error("Connection lost. Check the collection before retrying."),
+          );
         xhr.send(form);
       });
-      const failed = files.filter((_, i) => results[i].error);
-      if (failed.length) {
-        error(
-          files.length -
-            failed.length +
-            " saved. " +
-            results
-              .map((r, i) => (r.error ? files[i].name + " — " + r.error : ""))
-              .filter(Boolean)
-              .join(" · "),
-        );
-        set(failed);
-      } else close();
       await refresh();
+      close();
     } catch (e) {
       error(message(e));
     } finally {
+      saving.current = false;
       show("");
     }
   }
   return (
     <Modal
       title="Import images"
-      close={() => {
-        if (!progress) close();
+      origin={draft.origin}
+      close={close}
+      canClose={() =>
+        !saving.current &&
+        (!draft.files.length || confirm("Discard this import draft?"))
+      }
+      over={over}
+      onDragOver={(event) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = saving.current ? "none" : "copy";
+        if (!saving.current) setOver(true);
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node))
+          setOver(false);
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        setOver(false);
+        if (!saving.current) append(Array.from(event.dataTransfer.files));
       }}
     >
-      <fieldset disabled={!!progress}>
-        <label className="drop">
-          <ImagePlus />
-          Drop files, click to browse or paste with ⌘V
-          <input
-            type="file"
-            multiple
-            accept="image/jpeg,image/png,image/webp"
-            onChange={(e) => {
-              set([...files, ...Array.from(e.target.files || [])]);
-              e.target.value = "";
-            }}
-          />
-        </label>
-        <div className="previews">
-          {files.map((f, i) => (
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void upload();
+        }}
+      >
+        <fieldset disabled={!!progress}>
+          <label className="drop">
+            <ImagePlus aria-hidden="true" />
+            Drop images, browse files or paste with ⌘V
+            <input
+              type="file"
+              multiple
+              accept="image/jpeg,image/png,image/webp"
+              aria-label="Choose images"
+              onChange={(event) => {
+                append(Array.from(event.target.files || []));
+                event.target.value = "";
+              }}
+            />
+          </label>
+          {!!draft.files.length && (
+            <div className="previews draft-previews">
+              {draft.files.map(({ file, id }, index) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-label={"Remove image " + (index + 1) + ": " + file.name}
+                  onClick={() => remove(id)}
+                >
+                  <Preview file={file} />
+                  <X aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          )}
+          {s.categories.length ? (
+            <label>
+              Collection
+              <select
+                value={category || ""}
+                required
+                onChange={(event) => choose(+event.target.value)}
+              >
+                <option value="" disabled>
+                  Choose collection
+                </option>
+                {s.categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
             <button
-              key={i}
-              title={"Remove " + f.name}
-              onClick={() => set(files.filter((_, j) => j !== i))}
+              type="button"
+              className="border"
+              onClick={(event) => createCollection(event.currentTarget)}
             >
-              <Preview file={f} />
-              <X />
+              <Plus aria-hidden="true" /> New collection
             </button>
-          ))}
-        </div>
-        <label>
-          Category
-          <select value={category} onChange={(e) => choose(+e.target.value)}>
-            <option value={0}>Choose category</option>
-            {s.categories.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        {files.length > 1 && (
-          <div className="row">
-            {["One set", "Separate images"].map((t, i) => (
-              <label key={t} className="row">
-                <input
-                  type="radio"
-                  checked={separate === !!i}
-                  onChange={() => split(!!i)}
-                />
-                {t}
-              </label>
-            ))}
+          )}
+          <label>
+            Source URL <small>Optional</small>
+            <input
+              type="url"
+              value={source}
+              onChange={(event) => url(event.target.value)}
+            />
+          </label>
+          {err && <p role="alert">{err}</p>}
+          <div className="row import-actions">
+            <button
+              type="submit"
+              className="primary"
+              disabled={!draft.files.length || !category}
+            >
+              <Upload aria-hidden="true" />
+              {s.ready ? "Run Analysis" : "Import images"}
+            </button>
+            <span className="import-status" role="status" data-active={s.ready}>
+              <span className="import-status-dot" aria-hidden="true" />
+              {s.ready ? "Analysis on · API charges apply" : "Analysis paused"}
+            </span>
           </div>
-        )}
-        <label>
-          Source URL (optional)
-          <input
-            type="url"
-            value={source}
-            onChange={(e) => url(e.target.value)}
-            placeholder="https://"
-          />
-        </label>
-        <p>
-          {s.ready
-            ? "Automatic analysis via " + s.active
-            : "Analysis pending until enabled with a key in Settings."}
-        </p>
-        {err && <p role="alert">{err}</p>}
-        <button
-          className="primary"
-          disabled={!files.length || !category}
-          onClick={upload}
-        >
-          <Upload />
-          {progress ||
-            "Import " +
-              (files.length || "") +
-              (files.length === 1 ? " image" : " images")}
-        </button>
-      </fieldset>
+        </fieldset>
+        <output aria-live="polite">{progress}</output>
+      </form>
     </Modal>
   );
 }
@@ -579,30 +416,68 @@ function Palette({ p }: { p: Photo }) {
 function App() {
   const [s, state] = useState<State>(),
     [err, error] = useState(""),
-    [page, pageSet] = useState<Page>("Library"),
-    [category, choose] = useState(0),
-    [query, search] = useState(""),
+    [pasteNotice, setPasteNotice] = useState(""),
+    [page, setPage] = useState<Page>("Library"),
+    [autoPlay, setAutoPlay] = useState(
+      () => !matchMedia(reducedMotionQuery).matches,
+    ),
+    [panel, setPanel] = useState<Window>(),
+    [collection, setCollection] = useState<OpenCollection>(),
+    [draft, setDraft] = useState<Draft>(),
+    [detail, setDetail] = useState<Detail>(),
+    [cat, setCat] = useState<Cat>(),
+    [catOrigin, setCatOrigin] = useState<Origin>(),
+    [term, setTerm] = useState<Tag>(),
+    [termOrigin, setTermOrigin] = useState<Origin>(),
+    [merge, setMerge] = useState(""),
+    [drag, setDrag] = useState(0);
+  const [query, search] = useState(""),
+    [vocabQuery, searchVocabulary] = useState(""),
     [tag, filter] = useState(""),
     [old, sort] = useState(false),
-    [fav, favorite] = useState(false);
-  const [files, setFiles] = useState<File[] | null>(null),
-    [detail, view] = useState(""),
+    [colors, showColors] = useState(false),
+    [categoryFilter, filterCategory] = useState(0),
     [selected, select] = useState<string[]>([]),
-    [selecting, mode] = useState(false),
-    [cat, setCat] = useState<Cat>(),
-    [term, setTerm] = useState<Tag>(),
-    [merge, target] = useState(""),
-    [drag, hover] = useState(0);
+    [selecting, mode] = useState(false);
   const seq = useRef(0);
+  const nextFileId = useRef(0);
+  const draftOpen = !!draft;
+  const tabButtons = useRef<Record<Page, HTMLButtonElement | null>>({
+    Library: null,
+    Vocabulary: null,
+  });
+  const catalog = useMemo(() => {
+    const active = (s?.images || []).filter((image) => !image.trashed);
+    const byCategory = new Map<number, Photo[]>();
+    const tagCounts = new Map<string, number>();
+    for (const image of active) {
+      const images = byCategory.get(image.category_id);
+      if (images) images.push(image);
+      else byCategory.set(image.category_id, [image]);
+      for (const id of image.tag_ids)
+        tagCounts.set(id, (tagCounts.get(id) || 0) + 1);
+    }
+    return {
+      active,
+      trash: (s?.images || []).filter((image) => image.trashed),
+      albums: byCategory,
+      tagCounts,
+    };
+  }, [s?.images]);
+
   async function refresh() {
     const n = ++seq.current;
     try {
       const data = await api("state");
-      if (seq.current === n) state(data);
+      if (seq.current === n) {
+        state(data);
+        error("");
+      }
     } catch (e) {
-      error(message(e));
+      if (seq.current === n) error(message(e));
     }
   }
+
   useEffect(() => {
     let connection: EventSource | undefined;
     let connectedBefore = false;
@@ -628,160 +503,215 @@ function App() {
       window.removeEventListener("pageshow", connect);
     };
   }, []);
+
   useEffect(() => {
     if (
       !s?.opened ||
-      !s.images.some(
+      !catalog.active.some(
         (p) =>
-          !p.deleted_at &&
-          (p.analysis_status === "processing" ||
-            (s.ready && p.analysis_status === "pending")),
+          p.analysis_status === "processing" ||
+          (s.ready && p.analysis_status === "pending"),
       )
     )
       return;
     const id = setInterval(refresh, 2000);
     return () => clearInterval(id);
-  }, [s]);
-  function go(p: Page, c = 0, t = "") {
-    pageSet(p);
-    choose(c);
-    search("");
-    filter(t);
-    favorite(false);
-    view("");
-    select([]);
-    mode(false);
-    setFiles(null);
-    setTerm(undefined);
-    setCat(undefined);
-    error("");
-  }
-  async function opened() {
-    go("Library");
-    await refresh();
-  }
+  }, [s, catalog.active]);
+
+  useEffect(() => {
+    if (draftOpen) void refresh();
+  }, [draftOpen]);
+
+  useEffect(() => {
+    const preference = matchMedia(reducedMotionQuery);
+    function change(event: MediaQueryListEvent) {
+      if (event.matches) setAutoPlay(false);
+    }
+    preference.addEventListener("change", change);
+    return () => preference.removeEventListener("change", change);
+  }, []);
+
   async function change(route: string, data: unknown, done?: () => void) {
     try {
       await api(route, data);
-      done?.();
       await refresh();
-      return true;
+      done?.();
     } catch (e) {
       alert(message(e));
-      return false;
     }
   }
+
   function edit(ids: string[], action: string, extra = {}, done?: () => void) {
     return change("edit", { ids, action, ...extra }, done);
   }
+
   function move(ids: string[], category: number) {
     edit(ids, "move", { category }, () => {
       select([]);
       mode(false);
     });
   }
-  function add(f: File[]) {
-    if (!f.length) {
-      alert(
-        "Save the image and drop its file, or paste the image itself. Remote URLs are not fetched.",
+
+  const batch = useCallback(
+    (files: File[]) =>
+      files.map((file) => ({ id: ++nextFileId.current, file })),
+    [],
+  );
+
+  const add = useCallback(
+    (category: number, files: File[], origin?: Origin) => {
+      setPasteNotice("");
+      setDraft({ category, files: batch(files), origin });
+    },
+    [batch],
+  );
+
+  const append = useCallback(
+    (files: File[]) => {
+      if (!files.length) return;
+      const additions = batch(files);
+      setDraft(
+        (previous) =>
+          previous && { ...previous, files: [...previous.files, ...additions] },
       );
-      return;
-    }
-    setFiles((prev) => [...(prev || []), ...f]);
-  }
+    },
+    [batch],
+  );
+
+  const canStage = s?.opened && !draft && !detail && !panel && !cat && !term;
   useEffect(() => {
-    function paste(e: ClipboardEvent) {
+    if (!canStage || page !== "Library") return;
+    return listenForImagePaste(
+      (files) => add(collection?.id || 0, files, collection?.origin),
+      () => setPasteNotice("Clipboard access is blocked. Try pasting with ⌘V."),
+    );
+  }, [canStage, page, collection, add]);
+
+  useEffect(() => {
+    function drop(event: globalThis.DragEvent) {
+      event.preventDefault();
       if (
-        !s?.opened ||
-        e.target instanceof HTMLInputElement ||
-        detail ||
-        term ||
-        cat ||
-        document.querySelector("fieldset:disabled")
+        !canStage ||
+        collection ||
+        event.dataTransfer?.types.includes(internalDrag)
       )
         return;
-      const f = Array.from(e.clipboardData?.files || []);
-      if (f.length) {
-        e.preventDefault();
-        add(f);
-      } else if (e.clipboardData?.getData("text").startsWith("http")) add([]);
+      const files = Array.from(event.dataTransfer?.files || []);
+      if (files.length) {
+        setPage("Library");
+        add(0, files);
+      }
     }
-    function drop(e: globalThis.DragEvent) {
-      e.preventDefault();
-      if (
-        !s?.opened ||
-        detail ||
-        term ||
-        cat ||
-        document.querySelector("fieldset:disabled") ||
-        e.dataTransfer?.types.includes("application/x-atlas")
-      )
-        return;
-      add(Array.from(e.dataTransfer?.files || []));
-    }
-    const prevent = (e: Event) => e.preventDefault();
+    const prevent = (event: Event) => event.preventDefault();
     window.addEventListener("dragover", prevent);
     window.addEventListener("drop", drop);
-    window.addEventListener("paste", paste);
+    function clearDrag() {
+      setDrag(0);
+    }
+    window.addEventListener("dragend", clearDrag);
     return () => {
       window.removeEventListener("dragover", prevent);
       window.removeEventListener("drop", drop);
-      window.removeEventListener("paste", paste);
+      window.removeEventListener("dragend", clearDrag);
     };
-  }, [s, detail, term, cat]);
+  }, [canStage, collection, add]);
+
   if (!s)
     return (
-      <main>
-        {err || "Opening Design Atlas…"}
+      <main className="loading">
+        {err || "Opening Design Atlas…"}{" "}
         {err && <button onClick={refresh}>Retry</button>}
       </main>
     );
-  if (!s.opened) return <Welcome s={s} opened={opened} />;
-  const active = s.images.filter((p) => !p.deleted_at),
-    trash = s.images.filter((p) => p.deleted_at);
-  const cats = s.categories,
-    tags = s.vocabulary;
-  const current = cats.find((c) => c.id === category);
-  const p = s.images.find((i) => i.image_id === detail);
-  const group = p
-    ? active
-        .filter((i) => i.upload_id === p.upload_id)
-        .sort((a, b) => a.upload_order - b.upload_order)
-    : [];
-  const common = tags.filter((t) =>
-    group.every((i) => i.tag_ids.includes(t.tag_id)),
+  if (!s.opened) return <Welcome s={s} opened={refresh} />;
+
+  const cats = s.categories;
+  const tags = s.vocabulary;
+  const shouldTurnAlbums =
+    autoPlay && page === "Library" && canStage && !collection;
+  const current = cats.find((c) => c.id === collection?.id);
+  const p = detail && s.images.find((image) => image.image_id === detail.id);
+  const tagLookup = new Map(
+    tags.map((t) => [
+      t.tag_id,
+      t.term.toLowerCase(),
+    ]),
   );
-  const matches = (t: Tag) =>
-    [t.term, t.chinese, ...t.aliases]
-      .join(" ")
-      .toLowerCase()
-      .includes(query.trim().toLowerCase());
-  const photos = (page === "Trash" ? trash : active).filter(
-    (i) =>
-      (!category || category === i.category_id) &&
-      (!(page === "Favorites" || fav) || i.favorite) &&
-      (!tag || i.tag_ids.includes(tag)) &&
-      ([i.title, i.original_filename, i.analysis_text]
-        .join(" ")
-        .toLowerCase()
-        .includes(query.trim().toLowerCase()) ||
-        tags.some((t) => i.tag_ids.includes(t.tag_id) && matches(t))),
-  );
+  const searchTerm = query.trim().toLowerCase();
+  const photos =
+    panel?.kind === "Browse"
+      ? catalog.active.filter(
+          (image) =>
+            (!categoryFilter || image.category_id === categoryFilter) &&
+            (!tag || image.tag_ids.includes(tag)) &&
+            (!searchTerm ||
+              image.analysis_text?.toLowerCase().includes(searchTerm) ||
+              image.tag_ids.some((id) =>
+                tagLookup.get(id)?.includes(searchTerm),
+              )),
+        )
+      : [];
   if (old) photos.reverse();
-  const gallery = !["Vocabulary", "Settings"].includes(page);
-  function toggle(id: string) {
-    select(
-      selected.includes(id)
-        ? selected.filter((k) => k !== id)
-        : [...selected, id],
+  const neighbors =
+    panel?.kind === "Trash"
+      ? catalog.trash
+      : panel?.kind === "Browse"
+        ? photos
+        : catalog.active.filter(
+            (image) => image.category_id === (current?.id || p?.category_id),
+          );
+  const termGroups = new Map<string, Tag[]>(
+    [...tagKinds, "Other tags"].map((kind) => [kind, []]),
+  );
+  const termSearch = vocabQuery.trim().toLowerCase();
+  for (const term of tags) {
+    if (!tagLookup.get(term.tag_id)?.includes(termSearch)) continue;
+    const facet = tagKinds.find(
+      (kind) => kind.toLowerCase() === term.kind?.toLowerCase(),
+    );
+    termGroups.get(facet ?? "Other tags")?.push(term);
+  }
+  const visibleGroups = [...termGroups].filter(([, terms]) => terms.length > 0);
+
+  function openImage(image: Photo, element: HTMLElement) {
+    setDetail({ id: image.image_id, origin: from(element) });
+  }
+
+  function revealImage(image: Photo) {
+    setDetail((previous) => previous && { ...previous, id: image.image_id });
+  }
+
+  function browse(origin: Origin, id = "") {
+    search("");
+    filter(id);
+    filterCategory(0);
+    showColors(false);
+    mode(false);
+    select([]);
+    setPanel({ kind: "Browse", origin });
+  }
+
+  function tagLink(t: Tag) {
+    return (
+      <button
+        key={t.tag_id}
+        onClick={(event) => {
+          const origin = detail?.origin || from(event.currentTarget);
+          setDetail(undefined);
+          browse(origin, t.tag_id);
+        }}
+      >
+        {t.term}
+      </button>
     );
   }
+
   function destination(ids: string[]) {
     return (
       <select
-        aria-label="Move to category"
+        aria-label="Move to collection"
         value=""
-        onChange={(e) => move(ids, +e.target.value)}
+        onChange={(event) => move(ids, +event.target.value)}
       >
         <option disabled value="">
           Move to…
@@ -794,354 +724,539 @@ function App() {
       </select>
     );
   }
-  function heart(i: Photo) {
-    return (
-      <button
-        className={"heart " + (i.favorite ? "liked" : "")}
-        aria-label={i.favorite ? "Unfavorite" : "Favorite"}
-        onClick={() => edit([i.image_id], "favorite")}
-      >
-        <Heart fill={i.favorite ? "currentColor" : "none"} />
-      </button>
+
+  function editCollection(value: Cat, element: HTMLElement) {
+    setCat(value);
+    setCatOrigin(from(element));
+  }
+
+  function dropHandlers(id: number) {
+    return {
+      onDragOver(event: DragEvent<HTMLElement>) {
+        if (
+          !hasFiles(event) &&
+          !event.dataTransfer.types.includes(internalDrag)
+        )
+          return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = hasFiles(event) ? "copy" : "move";
+        setDrag(id);
+      },
+      onDragLeave(event: DragEvent<HTMLElement>) {
+        if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+          setDrag((previous) => (previous === id ? 0 : previous));
+        }
+      },
+      onDrop(event: DragEvent<HTMLElement>) {
+        event.preventDefault();
+        event.stopPropagation();
+        setDrag(0);
+        const files = Array.from(event.dataTransfer.files);
+        if (files.length) add(id, files, from(event.currentTarget));
+        else {
+          const keys = event.dataTransfer.getData(internalDrag);
+          if (keys) {
+            const ids = keys
+              .split(",")
+              .filter((key) =>
+                catalog.active.some(
+                  (image) => image.image_id === key && image.category_id !== id,
+                ),
+              );
+            if (ids.length) move(ids, id);
+          }
+        }
+      },
+    };
+  }
+
+  function erase(ids: string[], done?: () => void) {
+    const prompt =
+      ids.length === 1
+        ? "Permanently delete this original and record?"
+        : "Permanently delete all " + ids.length + " originals in Trash?";
+    if (confirm(prompt)) edit(ids, "erase", { confirm: true }, done);
+  }
+
+  function toggle(id: string) {
+    select((previous) =>
+      previous.includes(id)
+        ? previous.filter((key) => key !== id)
+        : [...previous, id],
     );
   }
-  function link(t: Tag) {
+
+  function imageTile(image: Photo, index: number, inTrash = false) {
     return (
-      <button key={t.tag_id} onClick={() => go("Library", 0, t.tag_id)}>
-        {t.term}
-      </button>
-    );
-  }
-  function navItem(n: Page) {
-    const Icon = nav[n];
-    return (
-      <button
-        key={n}
-        className={page === n && !category ? "active" : ""}
-        onClick={() => go(n)}
-      >
-        <Icon />
-        {n}
-        {n === "Library" && <span>{active.length}</span>}
-      </button>
-    );
-  }
-  function dropOn(e: DragEvent, id: number) {
-    hover(0);
-    const data = e.dataTransfer.getData("application/x-atlas");
-    if (data) {
-      e.preventDefault();
-      e.stopPropagation();
-      move(data.split(","), id);
-    } else {
-      e.stopPropagation();
-      e.preventDefault();
-      go("Library", id);
-      add(Array.from(e.dataTransfer.files));
-    }
-  }
-  return (
-    <div className="shell">
-      <aside>
-        <Brand />
-        <nav>
-          {(["Library", "Vocabulary", "Colors", "Favorites"] as Page[]).map(
-            navItem,
+      <article key={image.image_id}>
+        <button
+          type="button"
+          className={
+            "tile " + (selected.includes(image.image_id) ? "chosen" : "")
+          }
+          draggable={!inTrash}
+          onDragStart={(event) => {
+            event.dataTransfer.setData(
+              internalDrag,
+              selected.includes(image.image_id)
+                ? selected.join(",")
+                : image.image_id,
+            );
+            event.dataTransfer.effectAllowed = "move";
+          }}
+          onClick={(event) =>
+            !inTrash && selecting
+              ? toggle(image.image_id)
+              : openImage(image, event.currentTarget)
+          }
+          aria-label={
+            (!inTrash && selecting ? "Select image " : "Open image ") +
+            (index + 1)
+          }
+          aria-pressed={
+            !inTrash && selecting
+              ? selected.includes(image.image_id)
+              : undefined
+          }
+        >
+          <img
+            src={photo(image)}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            draggable={false}
+          />
+          {!inTrash && selecting && (
+            <b>{selected.includes(image.image_id) && <Check />}</b>
           )}
-        </nav>
-        <header>
-          <small>Categories</small>
-          <button
-            aria-label="Create category"
-            onClick={() => setCat({ id: 0, name: "" })}
-          >
-            <Plus />
-          </button>
-        </header>
-        <div className="cats">
-          {cats.map((c) => (
-            <div
-              key={c.id}
-              onDragOver={(e) => {
-                e.preventDefault();
-                hover(c.id);
-              }}
-              onDragLeave={() => hover(0)}
-              onDrop={(e) => dropOn(e, c.id)}
-              className={
-                drag === c.id ? "over" : c.id === category ? "active" : ""
-              }
-            >
-              <button onClick={() => go("Library", c.id)}>
-                {c.name}
-                <span>
-                  {active.filter((i) => i.category_id === c.id).length}
-                </span>
-              </button>
-              <button aria-label={"Edit " + c.name} onClick={() => setCat(c)}>
-                <Ellipsis />
-              </button>
-            </div>
-          ))}
+        </button>
+        {inTrash ? (
+          <div className="row trash-actions">
+            <button onClick={() => edit([image.image_id], "restore")}>
+              Restore
+            </button>
+            <button className="danger" onClick={() => erase([image.image_id])}>
+              Delete permanently
+            </button>
+          </div>
+        ) : (
+          colors && <Palette p={image} />
+        )}
+      </article>
+    );
+  }
+
+  return (
+    <div className="atlas-shell">
+      <header className="masthead">
+        <div className="masthead-brand">
+          <Brand />
         </div>
-        <nav className="bottom">
-          {navItem("Trash")}
-          {navItem("Settings")}
+        <nav role="tablist" aria-label="Canvas" className="canvas-tabs">
+          {(["Library", "Vocabulary"] as const).map((name) => (
+            <button
+              key={name}
+              type="button"
+              role="tab"
+              ref={(element) => {
+                tabButtons.current[name] = element;
+              }}
+              id={name + "-tab"}
+              aria-label={name}
+              aria-selected={page === name}
+              aria-controls={name + "-canvas"}
+              tabIndex={page === name ? 0 : -1}
+              className="canvas-tab"
+              onClick={() => setPage(name)}
+              onKeyDown={(event) => {
+                if (
+                  !["ArrowLeft", "ArrowRight", "Home", "End"].includes(
+                    event.key,
+                  )
+                )
+                  return;
+                event.preventDefault();
+                const target =
+                  event.key === "Home"
+                    ? "Library"
+                    : event.key === "End"
+                      ? "Vocabulary"
+                      : name === "Library"
+                        ? "Vocabulary"
+                        : "Library";
+                setPage(target);
+                tabButtons.current[target]?.focus();
+              }}
+            >
+              <span className="tab-dot" aria-hidden="true" />
+              <span className="tab-name" aria-hidden="true">
+                {name}
+              </span>
+            </button>
+          ))}
         </nav>
-      </aside>
-      <main>
-        <header>
-          <h1>{current?.name || page}</h1>
+        <div className="masthead-actions">
           <button
-            className="primary"
-            onClick={() =>
-              cats.length ? setFiles([]) : setCat({ id: 0, name: "" })
+            className="icon-button"
+            aria-label="Search library"
+            title="Search library"
+            onClick={(event) => browse(from(event.currentTarget))}
+          >
+            <Search />
+          </button>
+          <button
+            className="icon-button"
+            aria-label="Trash"
+            title="Trash"
+            onClick={(event) =>
+              setPanel({ kind: "Trash", origin: from(event.currentTarget) })
             }
           >
-            <Plus />
-            {cats.length ? "Import images" : "Create category"}
+            <Trash2 />
           </button>
-        </header>
+          <button
+            className="icon-button"
+            aria-label="Settings"
+            title="Settings"
+            onClick={(event) =>
+              setPanel({ kind: "Settings", origin: from(event.currentTarget) })
+            }
+          >
+            <Settings />
+          </button>
+        </div>
+      </header>
+
+      <main
+        className="canvas library-canvas"
+        id="Library-canvas"
+        role="tabpanel"
+        aria-labelledby="Library-tab"
+        hidden={page !== "Library"}
+      >
         {(err || s.warning) && (
-          <p role="alert">
+          <p className="canvas-warning" role="alert">
             {err || s.warning}
-            <button onClick={opened}>Refresh</button>
+            <button onClick={refresh}>Refresh</button>
           </p>
         )}
-        {page === "Settings" ? (
-          <Preferences s={s} refresh={refresh} />
-        ) : (
-          <>
-            <div className="bar row">
-              <label className="search grow">
-                <Search />
-                <input
-                  type="search"
-                  placeholder={
-                    gallery
-                      ? "Search titles, tags or analysis"
-                      : "Search vocabulary"
-                  }
-                  value={query}
-                  onChange={(e) => {
-                    search(e.target.value);
-                    select([]);
-                  }}
-                />
-              </label>
-              {gallery && (
-                <>
-                  {page === "Colors" && (
-                    <select
-                      aria-label="Category"
-                      value={category}
-                      onChange={(e) => choose(+e.target.value)}
-                    >
-                      <option value={0}>All categories</option>
-                      {cats.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                  <select
-                    aria-label="Filter by tag"
-                    value={tag}
-                    onChange={(e) => {
-                      filter(e.target.value);
-                      select([]);
-                    }}
-                  >
-                    <option value="">All tags</option>
-                    {tags.map((t) => (
-                      <option key={t.tag_id} value={t.tag_id}>
-                        {t.term}
-                      </option>
-                    ))}
-                  </select>
-                  {["Library", "Colors"].includes(page) && (
-                    <button
-                      aria-pressed={fav}
-                      title="Favorites only"
-                      onClick={() => {
-                        favorite(!fav);
-                        select([]);
-                      }}
-                    >
-                      <Heart fill={fav ? "currentColor" : "none"} />
-                    </button>
-                  )}
-                  <button onClick={() => sort(!old)}>
-                    <ArrowDownUp />
-                    {old ? "Oldest" : "Newest"}
-                  </button>
-                  {page === "Library" && (
-                    <button
-                      aria-pressed={selecting}
-                      onClick={() => {
-                        mode(!selecting);
-                        select([]);
-                      }}
-                    >
-                      <CheckSquare />
-                      {selecting ? "Done" : "Select"}
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-            {selecting && (
-              <div className="row">
-                <p>{selected.length} selected</p>
-                {selected.length > 0 && destination(selected)}
-              </div>
-            )}
-            {!gallery ? (
-              <div className="terms">
-                {tags.filter(matches).map((t) => (
-                  <article key={t.tag_id}>
-                    <button onClick={() => go("Library", 0, t.tag_id)}>
-                      <div>
-                        <h2>
-                          {t.term} <em>{t.chinese}</em>
-                        </h2>
-                        <p>{t.definition}</p>
-                        <small>{t.kind}</small>
-                      </div>
-                      <span>
-                        {
-                          active.filter((i) => i.tag_ids.includes(t.tag_id))
-                            .length
-                        }{" "}
-                        images
-                      </span>
-                      <ChevronRight />
-                    </button>
-                    <button
-                      aria-label={"Edit " + t.term}
-                      onClick={() => {
-                        setTerm(t);
-                        target("");
-                      }}
-                    >
-                      <Ellipsis />
-                    </button>
-                  </article>
-                ))}
-                {!tags.some(matches) && (
-                  <p>
-                    {query
-                      ? "No matching terms."
-                      : "Terms appear here after image analysis."}
-                  </p>
-                )}
-              </div>
-            ) : !photos.length ? (
-              <div className="empty">
-                {page === "Library" && !tag && !query && !fav ? (
+        {pasteNotice && (
+          <p className="canvas-warning" role="status">
+            {pasteNotice}
+          </p>
+        )}
+        <div className="albums">
+          {cats.map((c) => (
+            <Album
+              key={c.id}
+              categoryId={c.id}
+              name={c.name}
+              images={catalog.albums.get(c.id) || []}
+              autoPlay={!!shouldTurnAlbums}
+              expand={(origin) => setCollection({ id: c.id, origin })}
+              open={openImage}
+              add={(element) => add(c.id, [], from(element))}
+              over={drag === c.id && !collection}
+              {...dropHandlers(c.id)}
+            />
+          ))}
+          <button
+            className="album-add"
+            aria-label="New collection"
+            onClick={(event) =>
+              editCollection({ id: 0, name: "" }, event.currentTarget)
+            }
+          >
+            <Plus aria-hidden="true" />
+            <span>New collection</span>
+          </button>
+        </div>
+      </main>
+
+      <main
+        className="canvas vocabulary-canvas"
+        id="Vocabulary-canvas"
+        role="tabpanel"
+        aria-labelledby="Vocabulary-tab"
+        hidden={page !== "Vocabulary"}
+      >
+        <header className="vocabulary-heading">
+          <h1>Vocabulary</h1>
+          <label className="search">
+            <Search aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="Search vocabulary"
+              placeholder="Search vocabulary"
+              value={vocabQuery}
+              onChange={(event) => searchVocabulary(event.target.value)}
+            />
+          </label>
+        </header>
+        <div className="terms">
+          {visibleGroups.map(([kind, terms]) => (
+            <section className="term-group" key={kind}>
+              <h2 className="term-kind">{kind}</h2>
+              {terms.map((t) => (
+                <article key={t.tag_id}>
                   <button
-                    onClick={() =>
-                      cats.length ? setFiles([]) : setCat({ id: 0, name: "" })
+                    onClick={(event) =>
+                      browse(from(event.currentTarget), t.tag_id)
                     }
                   >
-                    <ImagePlus />
-                    <h2>
-                      {cats.length ? "Drop images here" : "Create a category"}
-                    </h2>
-                    <p>
-                      {cats.length
-                        ? "Click to browse or paste with ⌘V"
-                        : "Choose where to save your first image."}
-                    </p>
-                    <small>JPEG · PNG · WebP</small>
+                    <div>
+                      <h3 className="term-name">{t.term}</h3>
+                      {t.definition && <p>{t.definition}</p>}
+                    </div>
+                    <span>{catalog.tagCounts.get(t.tag_id) || 0} images</span>
+                    <ChevronRight aria-hidden="true" />
                   </button>
-                ) : (
-                  <p>No matching images</p>
-                )}
-              </div>
-            ) : (
-              <div className={"grid " + (page === "Colors" ? "colors" : "")}>
-                {photos.map((i) => (
-                  <article key={i.image_id}>
-                    <button
-                      className={
-                        "tile " +
-                        (selected.includes(i.image_id) ? "chosen" : "")
-                      }
-                      draggable
-                      onDragStart={(e) => {
-                        e.dataTransfer.setData(
-                          "application/x-atlas",
-                          selected.includes(i.image_id)
-                            ? selected.join(",")
-                            : i.image_id,
-                        );
-                        e.dataTransfer.effectAllowed = "move";
-                      }}
-                      onDragEnd={() => hover(0)}
-                      onClick={() =>
-                        selecting ? toggle(i.image_id) : view(i.image_id)
-                      }
-                    >
-                      <img
-                        loading="lazy"
-                        draggable={false}
-                        src={photo(i)}
-                        alt={label(i)}
-                      />
-                      {selecting && (
-                        <b>{selected.includes(i.image_id) && <Check />}</b>
-                      )}
-                    </button>
-                    <header>
-                      <button
-                        className="caption"
-                        onClick={() =>
-                          selecting ? toggle(i.image_id) : view(i.image_id)
-                        }
-                      >
-                        {label(i)}
-                      </button>
-                      {!i.deleted_at && heart(i)}
-                    </header>
-                    {page === "Colors" ? (
-                      <Palette p={i} />
-                    ) : (
-                      <small>
-                        {date(i)}
-                        {i.analysis_status !== "completed"
-                          ? " · " + i.analysis_status
-                          : ""}
-                      </small>
-                    )}
-                  </article>
-                ))}
-              </div>
-            )}
-          </>
-        )}
+                  <button
+                    className="icon-button"
+                    aria-label={"Edit " + t.term}
+                    onClick={(event) => {
+                      setTerm(t);
+                      setTermOrigin(from(event.currentTarget));
+                      setMerge("");
+                    }}
+                  >
+                    <Ellipsis />
+                  </button>
+                </article>
+              ))}
+            </section>
+          ))}
+          {!visibleGroups.length && (
+            <p>
+              {vocabQuery
+                ? "No matching terms."
+                : "Terms appear here after image analysis."}
+            </p>
+          )}
+        </div>
       </main>
-      {files && (
+
+      {collection && current && (
+        <Modal
+          title={current.name}
+          size="collection"
+          origin={collection.origin}
+          close={() => {
+            setDrag(0);
+            setCollection(undefined);
+          }}
+          over={drag === current.id}
+          {...dropHandlers(current.id)}
+        >
+          <div className="collection-actions row">
+            <button
+              className="border"
+              onClick={(event) =>
+                add(current.id, [], from(event.currentTarget))
+              }
+            >
+              <Plus /> Import images
+            </button>
+            <button
+              className="icon-button"
+              aria-label={"Edit " + current.name}
+              title="Edit collection"
+              onClick={(event) => editCollection(current, event.currentTarget)}
+            >
+              <Pencil />
+            </button>
+          </div>
+          <div className="collection-pages">
+            {(catalog.albums.get(current.id) || []).map((image, index) => (
+              <ImagePage
+                key={image.image_id}
+                image={image}
+                position={index + 1}
+                open={openImage}
+              />
+            ))}
+          </div>
+          {!catalog.albums.get(current.id)?.length && (
+            <button
+              className="collection-empty"
+              onClick={(event) =>
+                add(current.id, [], from(event.currentTarget))
+              }
+            >
+              <ImagePlus aria-hidden="true" />
+              Drop images here or browse files
+            </button>
+          )}
+        </Modal>
+      )}
+
+      {panel && (
+        <Modal
+          key={panel.kind}
+          title={panel.kind === "Browse" ? "Search library" : panel.kind}
+          origin={panel.origin}
+          size={panel.kind === "Settings" ? "settings" : "collection"}
+          close={() => setPanel(undefined)}
+        >
+          {panel.kind === "Settings" ? (
+            <Preferences
+              s={s}
+              refresh={refresh}
+              autoPlay={autoPlay}
+              setAutoPlay={setAutoPlay}
+            />
+          ) : panel.kind === "Trash" ? (
+            catalog.trash.length ? (
+              <>
+                <div className="row trash-toolbar">
+                  <button
+                    className="border"
+                    onClick={() =>
+                      edit(
+                        catalog.trash.map((image) => image.image_id),
+                        "restore",
+                      )
+                    }
+                  >
+                    Restore all
+                  </button>
+                  <button
+                    className="danger border"
+                    onClick={() =>
+                      erase(catalog.trash.map((image) => image.image_id))
+                    }
+                  >
+                    Empty Trash
+                  </button>
+                </div>
+                <div className="grid">
+                  {catalog.trash.map((image, index) =>
+                    imageTile(image, index, true),
+                  )}
+                </div>
+              </>
+            ) : (
+              <p className="quiet-empty">
+                Trash is empty. Images you move here can be restored.
+              </p>
+            )
+          ) : (
+            <>
+              <div className="bar row">
+                <label className="search grow">
+                  <Search aria-hidden="true" />
+                  <input
+                    type="search"
+                    aria-label="Search tags or analysis"
+                    placeholder="Search tags or analysis"
+                    value={query}
+                    onChange={(event) => {
+                      search(event.target.value);
+                      select([]);
+                    }}
+                  />
+                </label>
+                <select
+                  aria-label="Filter by collection"
+                  value={categoryFilter}
+                  onChange={(event) => {
+                    filterCategory(+event.target.value);
+                    select([]);
+                  }}
+                >
+                  <option value={0}>All collections</option>
+                  {cats.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Filter by tag"
+                  value={tag}
+                  onChange={(event) => {
+                    filter(event.target.value);
+                    select([]);
+                  }}
+                >
+                  <option value="">All tags</option>
+                  {tags.map((t) => (
+                    <option key={t.tag_id} value={t.tag_id}>
+                      {t.term}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  aria-pressed={colors}
+                  onClick={() => showColors(!colors)}
+                >
+                  Colors
+                </button>
+                <button onClick={() => sort(!old)}>
+                  <ArrowDownUp /> {old ? "Oldest" : "Newest"}
+                </button>
+                <button
+                  aria-pressed={selecting}
+                  onClick={() => {
+                    mode(!selecting);
+                    select([]);
+                  }}
+                >
+                  <CheckSquare /> {selecting ? "Done" : "Select"}
+                </button>
+              </div>
+              {selecting && (
+                <div className="row">
+                  <p>{selected.length} selected</p>
+                  {!!selected.length && destination(selected)}
+                </div>
+              )}
+              {photos.length ? (
+                <div className={"grid" + (colors ? " colors" : "")}>
+                  {photos.map((image, index) => imageTile(image, index))}
+                </div>
+              ) : (
+                <p className="quiet-empty">No matching images.</p>
+              )}
+            </>
+          )}
+        </Modal>
+      )}
+
+      {draft && (
         <Importer
-          files={files}
-          set={setFiles}
-          initial={category}
+          draft={draft}
+          append={append}
+          remove={(id) =>
+            setDraft(
+              (previous) =>
+                previous && {
+                  ...previous,
+                  files: previous.files.filter((entry) => entry.id !== id),
+                },
+            )
+          }
           s={s}
-          close={() => setFiles(null)}
+          close={() => setDraft(undefined)}
           refresh={refresh}
+          createCollection={(element) =>
+            editCollection({ id: 0, name: "" }, element)
+          }
+          collectionDialogOpen={!!cat}
         />
       )}
+
       {cat && (
         <Modal
-          title={cat.id ? "Edit category" : "New category"}
+          title={cat.id ? "Edit collection" : "New collection"}
+          origin={catOrigin}
           close={() => setCat(undefined)}
         >
           <form
-            onSubmit={(e) => {
-              e.preventDefault();
+            onSubmit={(event) => {
+              event.preventDefault();
               if (cat.name.trim())
-                change("category", { id: cat.id, name: cat.name }, () =>
+                change("category", { id: cat.id, name: cat.name.trim() }, () =>
                   setCat(undefined),
                 );
             }}
@@ -1153,37 +1268,52 @@ function App() {
                 autoFocus
                 maxLength={60}
                 value={cat.name}
-                onChange={(e) => setCat({ ...cat, name: e.target.value })}
+                onChange={(event) =>
+                  setCat({ ...cat, name: event.target.value })
+                }
               />
             </label>
             <div className="row">
-              <button className="primary" disabled={!cat.name.trim()}>
-                Save category
+              <button
+                type="submit"
+                className="primary"
+                disabled={!cat.name.trim()}
+              >
+                Save collection
               </button>
               {!!cat.id && (
                 <button
                   type="button"
+                  className="danger"
                   onClick={() => {
-                    if (confirm("Delete this empty category?"))
-                      change("category", { id: cat.id, confirm: true }, () =>
-                        go("Library"),
-                      );
+                    if (confirm("Delete this empty collection?"))
+                      change("category", { id: cat.id, confirm: true }, () => {
+                        setCat(undefined);
+                        setCollection(undefined);
+                      });
                   }}
                 >
-                  Delete empty category
+                  Delete empty collection
                 </button>
               )}
             </div>
           </form>
         </Modal>
       )}
+
       {term && (
-        <Modal title="Edit vocabulary" close={() => setTerm(undefined)}>
+        <Modal
+          title="Edit vocabulary"
+          origin={termOrigin}
+          close={() => setTerm(undefined)}
+        >
           <label>
             English name
             <input
               value={term.term}
-              onChange={(e) => setTerm({ ...term, term: e.target.value })}
+              onChange={(event) =>
+                setTerm({ ...term, term: event.target.value })
+              }
             />
           </label>
           <button
@@ -1200,7 +1330,10 @@ function App() {
           </button>
           <label>
             Merge into
-            <select value={merge} onChange={(e) => target(e.target.value)}>
+            <select
+              value={merge}
+              onChange={(event) => setMerge(event.target.value)}
+            >
               <option value="">Choose term</option>
               {tags
                 .filter((t) => t.tag_id !== term.tag_id)
@@ -1212,90 +1345,95 @@ function App() {
             </select>
           </label>
           <div className="row">
-            {["merge", "delete"].map((action) => (
-              <button
-                className="border"
-                key={action}
-                disabled={action === "merge" && !merge}
-                onClick={() => {
-                  if (
-                    confirm(
-                      "This will " +
-                        action +
-                        " the term across all images. Continue?",
+            {(["Merge", "Delete"] as const).map((text) => {
+              const action = text.toLowerCase();
+              return (
+                <button
+                  className={"border" + (text === "Delete" ? " danger" : "")}
+                  key={text}
+                  disabled={text === "Merge" && !merge}
+                  onClick={() => {
+                    if (
+                      confirm(
+                        "This will " +
+                          action +
+                          " the term across all images. Continue?",
+                      )
                     )
-                  )
-                    change(
-                      "vocabulary",
-                      { id: term.tag_id, action, value: merge, confirm: true },
-                      () => setTerm(undefined),
-                    );
-                }}
-              >
-                {action}
-              </button>
-            ))}
+                      change(
+                        "vocabulary",
+                        {
+                          id: term.tag_id,
+                          action,
+                          value: merge,
+                          confirm: true,
+                        },
+                        () => setTerm(undefined),
+                      );
+                  }}
+                >
+                  {text}
+                </button>
+              );
+            })}
           </div>
         </Modal>
       )}
-      {p && (
-        <Modal wide title={label(p)} close={() => view("")}>
+
+      {p && detail && (
+        <Modal
+          size="wide"
+          title="Image details"
+          hideTitle
+          origin={detail.origin}
+          close={() => setDetail(undefined)}
+        >
           <div className="detail">
             <div>
-              <a href={photo(p)} target="_blank" rel="noreferrer">
-                <img className="large" src={photo(p)} alt={label(p)} />
+              <a
+                href={photo(p)}
+                target="_blank"
+                rel="noreferrer"
+                aria-label="Open original image"
+              >
+                <img className="large" src={photo(p)} alt="" />
               </a>
-              {group.length > 1 && (
-                <>
-                  <h3>
-                    Set · {label(group[0])} · {group.length} images
-                  </h3>
-                  <div className="previews">
-                    {group.map((i) => (
-                      <button
-                        key={i.image_id}
-                        className={i === p ? "chosen" : ""}
-                        onClick={() => view(i.image_id)}
-                      >
-                        <img src={photo(i)} alt={label(i)} />
-                      </button>
-                    ))}
-                  </div>
-                  {common.length > 0 && (
-                    <div className="row">Shared {common.map(link)}</div>
-                  )}
-                </>
-              )}
             </div>
-            <div key={p.image_id}>
-              <div className="row">
+            <div key={p.image_id} className="image-notes">
+              <div className="row image-meta">
                 <small>
                   {cats.find((c) => c.id === p.category_id)?.name} · {date(p)}
                 </small>
-                {heart(p)}
               </div>
               {p.source_url && /^https?:\/\//i.test(p.source_url) && (
                 <a target="_blank" rel="noreferrer" href={p.source_url}>
                   View source ↗
                 </a>
               )}
-              <h3>Analysis · {p.analysis_status}</h3>
+              <h3>
+                Analysis <small>{p.analysis_status}</small>
+              </h3>
               <p className="analysis">
                 {p.analysis_text ||
                   p.analysis_error ||
                   (!s.ready
-                    ? "Set a key and enable analysis in Settings."
+                    ? "Enable analysis in Settings to generate notes and tags."
                     : "")}
               </p>
-              {!p.deleted_at &&
+              {!p.trashed &&
                 ["failed", "interrupted", "pending"].includes(
                   p.analysis_status,
                 ) && (
                   <button
                     className="border"
-                    onClick={() =>
-                      s.ready ? edit([detail], "analyze") : go("Settings")
-                    }
+                    onClick={(event) => {
+                      if (s.ready) edit([p.image_id], "analyze");
+                      else {
+                        const origin = from(event.currentTarget);
+                        setDetail(undefined);
+                        setPanel({ kind: "Settings", origin });
+                      }
+                    }}
                   >
                     {!s.ready
                       ? "Analysis settings"
@@ -1310,96 +1448,106 @@ function App() {
                   .filter((t) => p.tag_ids.includes(t.tag_id))
                   .map((t) => (
                     <div className="chip" key={t.tag_id}>
-                      {link(t)}
-                      <button
-                        aria-label={"Remove " + t.term}
-                        onClick={() =>
-                          edit([detail], "tags", {
-                            tags: p.tag_ids.filter((k) => k !== t.tag_id),
-                          })
-                        }
-                      >
-                        <X />
-                      </button>
+                      {tagLink(t)}
+                      {!p.trashed && (
+                        <button
+                          aria-label={"Remove " + t.term}
+                          onClick={() =>
+                            edit([p.image_id], "tags", {
+                              tags: p.tag_ids.filter((id) => id !== t.tag_id),
+                            })
+                          }
+                        >
+                          <X />
+                        </button>
+                      )}
                     </div>
                   ))}
-                <select
-                  aria-label="Add tag"
-                  value=""
-                  onChange={(e) =>
-                    edit([detail], "tags", {
-                      tags: [...p.tag_ids, e.target.value],
-                    })
-                  }
-                >
-                  <option value="" disabled>
-                    Add tag
-                  </option>
-                  {tags
-                    .filter((t) => !p.tag_ids.includes(t.tag_id))
-                    .map((t) => (
-                      <option key={t.tag_id} value={t.tag_id}>
-                        {t.term}
-                      </option>
-                    ))}
-                </select>
+                {!p.trashed && (
+                  <select
+                    aria-label="Add tag"
+                    value=""
+                    disabled={tags.every((t) => p.tag_ids.includes(t.tag_id))}
+                    onChange={(event) =>
+                      edit([p.image_id], "tags", {
+                        tags: [...p.tag_ids, event.target.value],
+                      })
+                    }
+                  >
+                    <option value="" disabled>
+                      Add tag
+                    </option>
+                    {tags
+                      .filter((t) => !p.tag_ids.includes(t.tag_id))
+                      .map((t) => (
+                        <option key={t.tag_id} value={t.tag_id}>
+                          {t.term}
+                        </option>
+                      ))}
+                  </select>
+                )}
               </div>
               <h3>Palette</h3>
               <Palette p={p} />
+              <details className="image-id">
+                <summary>Image ID</summary>
+                <code>{p.image_id}</code>
+              </details>
               <hr />
               <div className="row">
-                {destination([detail])}
-                {p.deleted_at ? (
+                {p.trashed ? (
                   <>
                     <button
                       onClick={() =>
-                        edit([detail], "restore", {}, () => view(""))
+                        edit([p.image_id], "restore", {}, () =>
+                          setDetail(undefined),
+                        )
                       }
                     >
                       Restore
                     </button>
                     <button
-                      onClick={() => {
-                        if (
-                          confirm(
-                            "Permanently delete this original and record?",
-                          )
-                        )
-                          edit([detail], "erase", { confirm: true }, () =>
-                            view(""),
-                          );
-                      }}
+                      className="danger"
+                      onClick={() =>
+                        erase([p.image_id], () => setDetail(undefined))
+                      }
                     >
                       Delete permanently
                     </button>
                   </>
                 ) : (
-                  <button
-                    onClick={() => edit([detail], "trash", {}, () => view(""))}
-                  >
-                    <Trash2 />
-                    Move to trash
-                  </button>
+                  <>
+                    {destination([p.image_id])}
+                    <button
+                      onClick={() =>
+                        edit([p.image_id], "trash", {}, () =>
+                          setDetail(undefined),
+                        )
+                      }
+                    >
+                      <Trash2 /> Move to trash
+                    </button>
+                  </>
                 )}
               </div>
               <div className="row">
-                {[-1, 1].map((d) => {
-                  const next = photos[photos.indexOf(p) + d];
+                {[-1, 1].map((offset) => {
+                  const index = neighbors.indexOf(p);
+                  const next =
+                    index < 0 ? undefined : neighbors[index + offset];
                   return (
                     <button
-                      key={d}
-                      disabled={!next || !photos.includes(p)}
-                      onClick={() => view(next.image_id)}
+                      key={offset}
+                      disabled={!next}
+                      onClick={() => next && revealImage(next)}
                     >
-                      {d < 0 ? (
+                      {offset < 0 ? (
                         <>
-                          <ChevronLeft />
-                          Previous
+                          <ChevronLeft /> Previous
                         </>
                       ) : (
                         <>
-                          Next
-                          <ChevronRight />
+                          Next <ChevronRight />
                         </>
                       )}
                     </button>
@@ -1413,4 +1561,5 @@ function App() {
     </div>
   );
 }
+
 createRoot(document.getElementById("root")!).render(<App />);
