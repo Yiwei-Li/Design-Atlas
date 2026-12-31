@@ -1,13 +1,11 @@
-"""Two small HTTPS adapters. No retries, redirects or implicit provider selection."""
+"""HTTPS adapters for the selected analysis provider."""
 
 import base64
 import json
-from functools import lru_cache
 from io import BytesIO
 from typing import Annotated
 
 import httpx
-from PIL import Image, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .library import check, picture
@@ -16,6 +14,12 @@ Short = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
 ]
 MAX_TAGS = 8
+QWEN_HOST = "https://dashscope-us.aliyuncs.com"
+PROVIDER_URLS = {
+    "OPENAI": "https://api.openai.com/v1",
+    "ANTHROPIC": "https://api.anthropic.com/v1",
+    "QWEN": QWEN_HOST + "/compatible-mode/v1",
+}
 
 
 class Strict(BaseModel):
@@ -46,17 +50,64 @@ Return only a JSON object with these two fields: {{"analysis":"...","tags":["...
 
 def connection(provider, key):
     check(key, "Enter an API key for this provider.")
-    openai = provider == "OPENAI"
-    base = "https://api.openai.com/v1" if openai else "https://api.anthropic.com/v1"
     headers = (
-        {"Authorization": "Bearer " + key}
-        if openai
-        else {"x-api-key": key, "anthropic-version": "2023-06-01"}
+        {"x-api-key": key, "anthropic-version": "2023-06-01"}
+        if provider == "ANTHROPIC"
+        else {"Authorization": "Bearer " + key}
     )
-    return base, headers
+    return PROVIDER_URLS[provider], headers
+
+
+def qwen_models(key, *, model=None):
+    _, headers = connection("QWEN", key)
+    params = {
+        "providers": "qwen",
+        "capabilities": "VU",
+        "features": "structured-outputs",
+        "language": "en-US",
+        "page_size": 20,
+    }
+    if model is not None:
+        params["model"] = model
+    models = {}
+    with httpx.Client(headers=headers, timeout=12, trust_env=False) as client:
+        page_no = 1
+        while True:
+            response = (
+                client.get(
+                    QWEN_HOST + "/api/v1/models", params={**params, "page_no": page_no}
+                )
+                .raise_for_status()
+                .json()
+            )
+            check(response["success"], "Qwen model list unavailable.")
+            page = response["output"]
+            check(
+                page["page_no"] == page_no and page["page_size"] > 0,
+                "Invalid Qwen model page.",
+            )
+            for item in page["models"]:
+                modalities = item["inference_metadata"]
+                if (
+                    "Image" in modalities["request_modality"]
+                    and "Text" in modalities["response_modality"]
+                ):
+                    model_id = item["model"]
+                    models[model_id] = {
+                        "id": model_id,
+                        "name": item.get("name") or model_id,
+                    }
+            if page_no * page["page_size"] >= page["total"]:
+                return sorted(
+                    models.values(), key=lambda item: (item["name"].casefold(), item["id"])
+                )
+            check(page["models"], "The provider returned an incomplete model list.")
+            page_no += 1
 
 
 def list_models(provider, key):
+    if provider == "QWEN":
+        return qwen_models(key)
     base, headers = connection(provider, key)
     models = {}
     params = {"limit": 100} if provider == "ANTHROPIC" else {}
@@ -89,11 +140,16 @@ def analysis_prompt(category, vocab):
     return PROMPT + "\nData: " + json.dumps(data, ensure_ascii=False)
 
 
-def image_content(openai, image, prompt):
-    if openai:
+def image_content(provider, image, prompt):
+    if provider == "OPENAI":
         return [
             {"type": "input_text", "text": prompt},
             {"type": "input_image", "image_url": "data:image/jpeg;base64," + image},
+        ]
+    if provider == "QWEN":
+        return [
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image}},
+            {"type": "text", "text": prompt},
         ]
     return [
         {
@@ -104,44 +160,17 @@ def image_content(openai, image, prompt):
     ]
 
 
-@lru_cache(maxsize=1)
-def estimate_sample():
-    image = Image.new("RGB", (512, 384), "#eae3d6")
-    draw = ImageDraw.Draw(image)
-    draw.ellipse((299, 35, 449, 185), fill="#cc9d76")
-    draw.polygon([(0, 262), (197, 92), (424, 384), (0, 384)], fill="#697565")
-    draw.rectangle((264, 217, 512, 384), fill="#a46d59")
-    out = BytesIO()
-    image.save(out, "JPEG", quality=88)
-    return base64.b64encode(out.getvalue()).decode()
-
-
-def count_sample(provider, key, model):
-    base, headers = connection(provider, key)
-    openai = provider == "OPENAI"
-    content = image_content(
-        openai,
-        estimate_sample(),
-        analysis_prompt("Architecture", []),
-    )
-    path = "/responses/input_tokens" if openai else "/messages/count_tokens"
-    envelope = "input" if openai else "messages"
-    body = {"model": model, envelope: [{"role": "user", "content": content}]}
-    with httpx.Client(headers=headers, timeout=15, trust_env=False) as client:
-        response = client.post(base + path, json=body).raise_for_status()
-        tokens = response.json()["input_tokens"]
-        check(
-            type(tokens) is int and tokens > 0,
-            "The provider did not return a valid token count.",
-        )
-        return tokens
-
-
 def request(cfg, test=False, data=None, category=None, vocab=None):
     provider = cfg["ACTIVE_PROVIDER"]
     model = cfg[provider + "_MODEL"]
-    base, headers = connection(provider, cfg[provider + "_API_KEY"])
-    openai = provider == "OPENAI"
+    key = cfg[provider + "_API_KEY"]
+    if test and provider == "QWEN":
+        check(
+            any(item["id"] == model for item in qwen_models(key, model=model)),
+            "Model unavailable for this Qwen key.",
+        )
+        return
+    base, headers = connection(provider, key)
     with httpx.Client(headers=headers, timeout=90, trust_env=False) as client:
         if test:
             client.get(base + "/models/" + model, timeout=12).raise_for_status()
@@ -149,8 +178,8 @@ def request(cfg, test=False, data=None, category=None, vocab=None):
         out = BytesIO()
         picture(data, 1440)[1].save(out, "JPEG", quality=88)
         image = base64.b64encode(out.getvalue()).decode()
-        content = image_content(openai, image, analysis_prompt(category, vocab))
-        if openai:
+        content = image_content(provider, image, analysis_prompt(category, vocab))
+        if provider == "OPENAI":
             response = (
                 client.post(
                     base + "/responses",
@@ -170,6 +199,22 @@ def request(cfg, test=False, data=None, category=None, vocab=None):
                 for item in msg.get("content", [])
                 if item["type"] == "output_text"
             )
+        elif provider == "QWEN":
+            response = (
+                client.post(
+                    base + "/chat/completions",
+                    json={
+                        "model": model,
+                        "enable_thinking": False,
+                        "max_tokens": 900,
+                        "response_format": {"type": "json_object"},
+                        "messages": [{"role": "user", "content": content}],
+                    },
+                )
+                .raise_for_status()
+                .json()
+            )
+            raw = response["choices"][0]["message"]["content"]
         else:
             response = (
                 client.post(

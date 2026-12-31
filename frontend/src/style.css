@@ -1056,8 +1056,7 @@ summary {
 .model-picker > summary::-webkit-details-marker {
   display: none;
 }
-.model-picker summary:focus-visible,
-.manual-model summary:focus-visible {
+.model-picker summary:focus-visible {
   outline: 2px solid var(--rust);
   outline-offset: 2px;
 }
@@ -1089,19 +1088,14 @@ summary {
 .model-search input {
   padding-left: 34px;
 }
-.model-menu-label {
-  display: block;
-  padding: 4px 3px;
-}
 .model-options {
   max-height: 210px;
   overflow: auto;
 }
 .model-options button {
-  justify-content: space-between;
+  justify-content: flex-start;
   width: 100%;
   text-align: left;
-  gap: 12px;
   padding: 7px;
 }
 .model-options button span {
@@ -1110,26 +1104,6 @@ summary {
 .model-options button small {
   display: block;
 }
-.model-options button > small {
-  text-align: right;
-  flex-shrink: 0;
-}
-.manual-model {
-  margin: 9px 0 15px;
-  font-size: 13px;
-  color: var(--muted);
-}
-.model-cost {
-  margin: 12px 0 19px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-.model-cost > p:first-child {
-  margin-top: 0;
-  color: inherit;
-}
-.model-cost .cost-note {
-  font-size: 13px;
-  margin: 7px 0;
+.settings-actions {
+  margin-top: 18px;
 }

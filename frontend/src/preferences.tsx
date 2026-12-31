@@ -1,15 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Pause, Play, RefreshCw, Search } from "lucide-react";
 import { api, message } from "./api";
-import {
-  formatRate,
-  formatSampleCost,
-  modelPrice,
-  priceDate,
-  priceSources,
-  sampleOutputTokens,
-  type Provider,
-} from "./model-prices";
+
+type Provider = "OPENAI" | "ANTHROPIC" | "QWEN";
 
 export type AnalysisSettingsState = {
   path: string;
@@ -25,25 +18,19 @@ type Catalog = {
   status: "idle" | "loading" | "loaded";
   error?: string;
 };
-type Estimate = {
-  status: "loading" | "done";
-  inputTokens?: number;
-  error?: string;
-};
 
 const emptyCatalog: Catalog = { models: [], status: "idle" };
 const providerNames: Record<Provider, string> = {
   OPENAI: "OpenAI",
   ANTHROPIC: "Claude",
+  QWEN: "Qwen",
 };
 
 function ModelPicker({
-  provider,
   model,
   onSelect,
   catalog,
 }: {
-  provider: Provider;
   model: string;
   onSelect: (id: string) => void;
   catalog: Catalog;
@@ -105,37 +92,24 @@ function ModelPicker({
         )}
         {catalog.status === "loaded" &&
           (models.length ? (
-            <>
-              <small className="model-menu-label">
-                {models.length} models · USD / 1M input and output tokens
-              </small>
-              <div className="model-options" aria-label="Available models">
-                {models.map((entry) => {
-                  const price = modelPrice(provider, entry.id);
-                  return (
-                    <button
-                      type="button"
-                      key={entry.id}
-                      aria-pressed={entry.id === model}
-                      onClick={() => {
-                        onSelect(entry.id);
-                        close();
-                      }}
-                    >
-                      <span>
-                        {entry.name}
-                        {entry.name !== entry.id && <small>{entry.id}</small>}
-                      </span>
-                      <small>
-                        {price
-                          ? price.map(formatRate).join(" / ")
-                          : "See official pricing"}
-                      </small>
-                    </button>
-                  );
-                })}
-              </div>
-            </>
+            <div className="model-options" aria-label="Available models">
+              {models.map((entry) => (
+                <button
+                  type="button"
+                  key={entry.id}
+                  aria-pressed={entry.id === model}
+                  onClick={() => {
+                    onSelect(entry.id);
+                    close();
+                  }}
+                >
+                  <span>
+                    {entry.name}
+                    {entry.name !== entry.id && <small>{entry.id}</small>}
+                  </span>
+                </button>
+              ))}
+            </div>
           ) : (
             <p>
               {query ? "No matching models." : "This key returned no models."}
@@ -161,19 +135,11 @@ export function Preferences({
   const [model, setModel] = useState(s.providers[s.active].model);
   const [key, setKey] = useState("");
   const [catalog, setCatalog] = useState<Catalog>(emptyCatalog);
-  const [estimate, setEstimate] = useState<Estimate>();
   const [status, setStatus] = useState("");
   const [saving, setSaving] = useState(false);
   const listVersion = useRef(0);
-  const estimateVersion = useRef(0);
   const saved = s.providers[provider].suffix;
   const active = s.providers[s.active];
-  const price = modelPrice(provider, model);
-
-  function resetEstimate() {
-    ++estimateVersion.current;
-    setEstimate(undefined);
-  }
 
   async function loadModels(target: Provider, draftKey = "") {
     const version = ++listVersion.current;
@@ -195,27 +161,8 @@ export function Preferences({
     if (s.providers[provider].suffix) void loadModels(provider);
     return () => {
       ++listVersion.current;
-      ++estimateVersion.current;
     };
   }, [provider]);
-
-  async function estimateSample() {
-    const version = ++estimateVersion.current;
-    setEstimate({ status: "loading" });
-    try {
-      const data: { input_tokens: number } = await api("models/estimate", {
-        provider,
-        model,
-        key,
-      });
-      if (version === estimateVersion.current) {
-        setEstimate({ status: "done", inputTokens: data.input_tokens });
-      }
-    } catch (error) {
-      if (version === estimateVersion.current)
-        setEstimate({ status: "done", error: message(error) });
-    }
-  }
 
   async function perform(
     route: string,
@@ -254,17 +201,11 @@ export function Preferences({
         if (remove) {
           ++listVersion.current;
           setCatalog(emptyCatalog);
-          resetEstimate();
         } else if (key) {
           void loadModels(provider);
         }
       },
     );
-  }
-
-  function chooseModel(id: string) {
-    resetEstimate();
-    setModel(id);
   }
 
   return (
@@ -330,11 +271,14 @@ export function Preferences({
                   setProvider(next);
                   setKey("");
                   setStatus("");
-                  chooseModel(s.providers[next].model);
+                  setModel(s.providers[next].model);
                 }}
               >
-                <option value="OPENAI">OpenAI</option>
-                <option value="ANTHROPIC">Claude</option>
+                {Object.entries(providerNames).map(([id, name]) => (
+                  <option key={id} value={id}>
+                    {name}
+                  </option>
+                ))}
               </select>
             </label>
             <label>
@@ -349,7 +293,6 @@ export function Preferences({
                 onChange={(event) => {
                   ++listVersion.current;
                   setCatalog(emptyCatalog);
-                  resetEstimate();
                   setKey(event.target.value);
                 }}
               />
@@ -361,10 +304,9 @@ export function Preferences({
               <h3>Model</h3>
               <ModelPicker
                 key={provider}
-                provider={provider}
                 model={model}
                 catalog={catalog}
-                onSelect={chooseModel}
+                onSelect={setModel}
               />
             </div>
             <button
@@ -387,68 +329,7 @@ export function Preferences({
                 The selected model is absent from the latest list for this key.
               </p>
             )}
-          <details className="manual-model">
-            <summary>Enter a model ID</summary>
-            <label>
-              Model ID
-              <input
-                value={model}
-                maxLength={240}
-                onChange={(event) => chooseModel(event.target.value.trim())}
-              />
-            </label>
-          </details>
-
-          <section className="model-cost">
-            {price ? (
-              <>
-                <p>
-                  <strong>{formatRate(price[0])}</strong> input ·{" "}
-                  <strong>{formatRate(price[1])}</strong> output{" "}
-                  <small>USD / 1M tokens</small>
-                </p>
-                <div className="row">
-                  <button
-                    type="button"
-                    className="border"
-                    disabled={
-                      (!key && !saved) || estimate?.status === "loading"
-                    }
-                    onClick={() => void estimateSample()}
-                  >
-                    {estimate?.status === "loading"
-                      ? "Counting sample tokens…"
-                      : "Estimate sample image"}
-                  </button>
-                  {estimate?.inputTokens && (
-                    <output aria-live="polite">
-                      {formatSampleCost(price, estimate.inputTokens)} USD /
-                      image
-                    </output>
-                  )}
-                </div>
-                {estimate?.error && <p role="alert">{estimate.error}</p>}
-                <p className="cost-note">
-                  {estimate?.inputTokens
-                    ? `${estimate.inputTokens.toLocaleString()} input tokens for the sample · ${sampleOutputTokens.join("–")} assumed output tokens. Your vocabulary and response length affect actual cost.`
-                    : "The provider counts tokens for a generated 512 × 384 sample. The estimate uses a short analysis response."}
-                </p>
-              </>
-            ) : (
-              <p>
-                Standard token rates for this model are unavailable in the local
-                price table.
-              </p>
-            )}
-            <small>
-              Rates checked {priceDate}.{" "}
-              <a href={priceSources[provider]} target="_blank" rel="noreferrer">
-                Official pricing ↗
-              </a>
-            </small>
-          </section>
-
-          <div className="row">
+          <div className="row settings-actions">
             <button type="submit" className="primary" disabled={!model}>
               Save settings
             </button>
@@ -491,11 +372,6 @@ export function Preferences({
       <p>
         Library folder <code>{s.path}</code>
       </p>
-      <div className="row">
-        <a className="border" href="/api/export" download>
-          Export metadata (JSON)
-        </a>
-      </div>
     </div>
   );
 }

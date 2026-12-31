@@ -400,7 +400,7 @@ def state(tag: str | None = None):
                     if cfg[p + "_API_KEY"]
                     else "",
                 }
-                for p in ("OPENAI", "ANTHROPIC")
+                for p in analysis.PROVIDER_URLS
             },
         }
         if lib:
@@ -439,15 +439,12 @@ MODEL_ID = r"^[a-zA-Z0-9_-][a-zA-Z0-9._:-]{0,239}$"
 
 
 class ProviderKey(Strict):
-    provider: Literal["OPENAI", "ANTHROPIC"]
+    provider: Literal["OPENAI", "ANTHROPIC", "QWEN"]
     key: str = Field(default="", max_length=512)
 
 
-class ModelRequest(ProviderKey):
+class Settings(ProviderKey):
     model: str = Field(pattern=MODEL_ID)
-
-
-class Settings(ModelRequest):
     delete: bool = False
     enabled: bool
 
@@ -472,17 +469,6 @@ def provider_models(req: ProviderKey):
     except analysis_errors:
         raise Problem(
             "Model list unavailable. Check the API key and connection."
-        ) from None
-
-
-@app.post("/api/models/estimate")
-def estimate_model(req: ModelRequest):
-    key = request_key(req)
-    try:
-        return {"input_tokens": analysis.count_sample(req.provider, key, req.model)}
-    except analysis_errors:
-        raise Problem(
-            "Sample token count unavailable for this model or API key."
         ) from None
 
 
@@ -527,15 +513,6 @@ def test_connection():
         raise Problem(
             "Connection failed. Check saved key, model and network."
         ) from None
-
-
-@app.get("/api/export")
-def export():
-    with lock:
-        return JSONResponse(
-            current().snapshot(),
-            headers={"Content-Disposition": 'attachment; filename="design-atlas.json"'},
-        )
 
 
 @app.get("/api/image/{key}")

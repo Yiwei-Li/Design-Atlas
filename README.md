@@ -1,6 +1,6 @@
 # Design Atlas
 
-A private visual reference library for macOS. Browse collections as albums, import images from files or the clipboard, and explore extracted colors and vocabulary. Optional OpenAI or Claude analysis adds English design notes and tags.
+A private visual reference library for macOS. Browse collections as albums, import images from files or the clipboard, and explore extracted colors and vocabulary. Optional OpenAI, Claude, or Qwen analysis adds English design notes and tags.
 
 ## Get started
 
@@ -28,7 +28,7 @@ Choose **Create library** on first launch. Close the last Design Atlas tab or ch
 - **`data/library/images/`** stores the original files by category. A move in Design Atlas also moves the original on disk.
 - **`data/library/trash/`** holds trashed originals. Restoring an image returns it to its collection.
 
-**Export metadata** saves a JSON copy of the image records and vocabulary. When an older library is opened, the app migrates SQLite records to the current schema and moves previously trashed originals into the Trash folder.
+When an older library is opened, the app migrates SQLite records to the current schema and moves previously trashed originals into the Trash folder.
 
 Use **Restore all** or **Empty Trash** to act on the entire Trash. Permanent deletion always requires confirmation. Manage files through Design Atlas so that records and originals stay in sync.
 
@@ -36,9 +36,9 @@ To move to another Mac, quit Design Atlas and wait for it to exit. Clone the pro
 
 ## Optional AI analysis
 
-You can import and browse images without an API key. In **Settings**, choose OpenAI or Claude, enter a key, and use **Refresh models** to see and search the provider's list for that key. Save the chosen model and key, then use **Resume analysis** when ready.
+You can import and browse images without an API key. In **Settings**, choose OpenAI, Claude, or Qwen, enter a key, and use **Refresh models** to see and search the provider's model catalog. Save the chosen model and key, then use **Resume analysis** when ready.
 
-Settings shows standard public input and output rates from a dated local price table. **Estimate sample image** sends a generated 512 × 384 reference through the provider's token-counting endpoint and applies the local rates to the count and an assumed output range.
+For **Qwen**, create a pay-as-you-go [Alibaba Cloud Model Studio API key](https://www.alibabacloud.com/help/en/model-studio/get-api-key) in **US (Virginia)**. Start with `qwen3.7-flash`, the default. The picker shows Qwen models with vision input, text output, and structured output in the catalog.
 
 **Pause analysis** stops new analysis requests and keeps imports local. An active request can finish, and pending images wait until you resume. Actual analysis sends a resized copy of each image and design context to the selected provider. API charges are separate from chat subscriptions.
 

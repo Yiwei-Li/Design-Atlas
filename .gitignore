@@ -12,3 +12,4 @@ images/
 catalog/
 .ruff_cache/
 /reference/
+/backend/test_qwen_connection.py

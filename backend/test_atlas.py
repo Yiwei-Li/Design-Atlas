@@ -418,8 +418,7 @@ class Atlas(unittest.TestCase):
             self.assertEqual(calls[-1], "api.openai.com")
             self.configure(delete=True)
             self.assertFalse(self.state()["ready"])
-        for route in ("state", "export"):
-            self.assertNotIn("fake-private", self.client.get("/api/" + route).text)
+        self.assertNotIn("fake-private", self.client.get("/api/state").text)
         self.assertNotIn(b"fake-private", (self.root / "design_atlas.db").read_bytes())
         self.assertEqual(
             self.client.post(
@@ -428,36 +427,29 @@ class Atlas(unittest.TestCase):
             403,
         )
 
-    def test_model_discovery_and_sample_count(self):
+    def test_model_discovery(self):
         self.configure(provider="ANTHROPIC", model="claude-haiku-4-5", enabled=False)
         calls = []
 
         def transport(request):
-            calls.append((request.url.host, request.url.path))
+            calls.append(request.url.path)
+            self.assertEqual(request.method, "GET")
             openai = request.url.host == "api.openai.com"
             if openai:
                 self.assertEqual(request.headers["Authorization"], "Bearer draft-key-1234")
-            else:
-                self.assertIn("x-api-key", request.headers)
-            if request.method == "GET":
-                if openai and not request.url.params.get("after"):
+                if not request.url.params.get("after"):
                     return httpx.Response(200, json={
                         "data": [{"id": "gpt-6-luna"}],
                         "has_more": True,
                         "last_id": "gpt-6-luna",
                     })
-                if openai:
-                    self.assertEqual(request.url.params["after"], "gpt-6-luna")
-                return httpx.Response(200, json={
-                    "data": [{"id": "custom-model", "display_name": "Custom model"}],
-                    "has_more": False,
-                })
-            body = json.loads(request.content)
-            content = body["input" if openai else "messages"][0]["content"]
-            encoded = content[1]["image_url"].split(",", 1)[1] if openai else content[0]["source"]["data"]
-            with Image.open(BytesIO(base64.b64decode(encoded))) as image:
-                self.assertEqual(image.size, (512, 384))
-            return httpx.Response(200, json={"input_tokens": 1000})
+                self.assertEqual(request.url.params["after"], "gpt-6-luna")
+            else:
+                self.assertIn("x-api-key", request.headers)
+            return httpx.Response(200, json={
+                "data": [{"id": "custom-model", "display_name": "Custom model"}],
+                "has_more": False,
+            })
 
         client = httpx.Client
         with patch.object(httpx, "Client", side_effect=lambda **kw: client(
@@ -466,14 +458,7 @@ class Atlas(unittest.TestCase):
             models = self.post("models", provider="OPENAI", key="draft-key-1234")["models"]
             self.assertEqual([model["id"] for model in models], ["custom-model", "gpt-6-luna"])
             self.assertEqual(self.post("models", provider="ANTHROPIC")["models"][0]["name"], "Custom model")
-            for body in (
-                {"provider": "OPENAI", "key": "draft-key-1234", "model": "gpt-6-luna"},
-                {"provider": "ANTHROPIC", "model": "claude-haiku-4-5"},
-            ):
-                self.assertEqual(self.post("models/estimate", **body), {"input_tokens": 1000})
-        self.assertEqual([path for _, path in calls], ["/v1/models"] * 3 + [
-            "/v1/responses/input_tokens", "/v1/messages/count_tokens",
-        ])
+        self.assertEqual(calls, ["/v1/models"] * 3)
         self.assertFalse(self.state()["providers"]["OPENAI"]["suffix"])
         self.assertFalse(self.state()["ready"])
         self.assertEqual(self.state()["images"], [])
@@ -700,6 +685,101 @@ class Atlas(unittest.TestCase):
         for photo in snapshot["images"]:
             self.assertEqual(photo["analysis_text"], description)
             self.assertEqual(set(photo["tag_ids"]), expected_ids)
+
+    def test_qwen_settings_catalog_and_image_analysis(self):
+        self.upload()
+        model = "qwen3.7-flash"
+        key = "sk-mock-qwen-1234"
+        self.assertEqual(
+            self.state()["providers"]["QWEN"], {"model": model, "suffix": ""}
+        )
+        calls = []
+
+        def entry(model_id, inputs):
+            return {
+                "model": model_id,
+                "inference_metadata": {
+                    "request_modality": inputs,
+                    "response_modality": ["Text"],
+                },
+            }
+
+        def transport(request):
+            self.assertEqual(request.url.host, "dashscope-us.aliyuncs.com")
+            self.assertEqual(request.headers["Authorization"], "Bearer " + key)
+            calls.append(request.method)
+            if request.method == "GET":
+                self.assertEqual(request.url.path, "/api/v1/models")
+                params = request.url.params
+                self.assertEqual(params["providers"], "qwen")
+                self.assertEqual(params["capabilities"], "VU")
+                self.assertEqual(params["features"], "structured-outputs")
+                page_no = int(params["page_no"])
+                if "model" in params:
+                    self.assertEqual(params["model"], model)
+                    models, total = [entry(model, ["Image", "Text"])], 1
+                elif page_no == 1:
+                    models, total = [entry("text-only", ["Text"])], 2
+                else:
+                    models, total = [entry(model, ["Image", "Text"])], 2
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "output": {
+                            "page_no": page_no,
+                            "page_size": 1,
+                            "total": total,
+                            "models": models,
+                        },
+                    },
+                )
+
+            self.assertEqual(request.url.path, "/compatible-mode/v1/chat/completions")
+            body = json.loads(request.content)
+            self.assertEqual(body["model"], model)
+            self.assertIs(body["enable_thinking"], False)
+            self.assertEqual(body["response_format"], {"type": "json_object"})
+            image, prompt = body["messages"][0]["content"]
+            self.assertEqual(image["type"], "image_url")
+            prefix, encoded = image["image_url"]["url"].split(",", 1)
+            self.assertEqual(prefix, "data:image/jpeg;base64")
+            with Image.open(BytesIO(base64.b64decode(encoded))) as photo:
+                self.assertEqual(photo.size, (25, 17))
+            self.assertEqual(
+                json.loads(prompt["text"].rsplit("\nData: ", 1)[1]),
+                {"collection": "Interior Design", "vocabulary": []},
+            )
+            result = json.dumps({
+                "analysis": "A warm field of color unifies the composition.",
+                "tags": ["Color Field"],
+            })
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": result}}]}
+            )
+
+        client = httpx.Client
+        with patch.object(
+            httpx,
+            "Client",
+            side_effect=lambda **kw: client(
+                transport=httpx.MockTransport(transport), **kw
+            ),
+        ):
+            catalog = self.post("models", provider="QWEN", key=key)
+            self.assertEqual(catalog["models"], [{"id": model, "name": model}])
+            self.assertFalse(self.state()["providers"]["QWEN"]["suffix"])
+            self.configure(provider="QWEN", model=model, key=key, enabled=False)
+            self.assertFalse(server.process())
+            self.assertEqual(self.state()["providers"]["QWEN"]["suffix"], "••••1234")
+            self.post("test")
+            self.assertEqual(calls, ["GET", "GET", "GET"])
+            self.post("analysis-status", enabled=True)
+            self.assertTrue(server.process())
+        self.assertEqual(calls[-1], "POST")
+        snapshot = self.state()
+        self.assertEqual(snapshot["images"][0]["analysis_status"], "completed")
+        self.assertEqual(snapshot["vocabulary"][0]["term"], "Color Field")
 
 
 class DesktopShutdown(unittest.IsolatedAsyncioTestCase):
