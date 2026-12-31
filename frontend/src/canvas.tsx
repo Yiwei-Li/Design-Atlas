@@ -11,8 +11,6 @@ import {
 } from "react";
 import {
   ArrowUpRight,
-  ChevronLeft,
-  ChevronRight,
   ImagePlus,
   X,
 } from "lucide-react";
@@ -218,6 +216,151 @@ export function ImagePage({
   );
 }
 
+const albumTiltLagMs = 220;
+
+function attachAlbumTilt(frame: HTMLDivElement) {
+  const motion = matchMedia(reducedMotionQuery);
+  let animationFrame: number | undefined;
+  let pointer: { x: number; y: number } | undefined;
+  let targetX = 0;
+  let targetY = 0;
+  let x = 0;
+  let y = 0;
+  let lastFrame = 0;
+
+  function stop() {
+    if (animationFrame !== undefined) cancelAnimationFrame(animationFrame);
+    animationFrame = undefined;
+    pointer = undefined;
+    targetX = targetY = x = y = lastFrame = 0;
+    delete frame.dataset.tilting;
+    frame.style.removeProperty("--album-tilt-x");
+    frame.style.removeProperty("--album-tilt-y");
+  }
+
+  function animate(time: number) {
+    animationFrame = undefined;
+    if (pointer) {
+      const { left, top, width, height } = frame.getBoundingClientRect();
+      if (width && height) {
+        targetX = Math.max(-1, Math.min(1, (2 * (pointer.x - left)) / width - 1));
+        targetY = Math.max(-1, Math.min(1, (2 * (pointer.y - top)) / height - 1));
+      }
+      pointer = undefined;
+    }
+
+    const elapsed = lastFrame ? Math.min(time - lastFrame, 50) : 1000 / 60;
+    const weight = 1 - Math.exp(-elapsed / albumTiltLagMs);
+    x += (targetX - x) * weight;
+    y += (targetY - y) * weight;
+    const settled = Math.abs(targetX - x) < 0.005 && Math.abs(targetY - y) < 0.005;
+    if (settled) {
+      x = targetX;
+      y = targetY;
+    }
+    frame.style.setProperty("--album-tilt-x", String(x));
+    frame.style.setProperty("--album-tilt-y", String(y));
+    lastFrame = settled ? 0 : time;
+    if (!settled) schedule();
+  }
+
+  function schedule() {
+    if (animationFrame === undefined) animationFrame = requestAnimationFrame(animate);
+  }
+
+  function move(event: PointerEvent) {
+    if (motion.matches || event.pointerType !== "mouse" || event.buttons) return;
+    pointer = { x: event.clientX, y: event.clientY };
+    frame.dataset.tilting = "";
+    schedule();
+  }
+
+  function reset() {
+    if (!frame.hasAttribute("data-tilting")) return;
+    pointer = undefined;
+    targetX = targetY = 0;
+    delete frame.dataset.tilting;
+    schedule();
+  }
+
+  frame.addEventListener("pointermove", move);
+  frame.addEventListener("pointerleave", reset);
+  frame.addEventListener("pointercancel", reset);
+  frame.addEventListener("dragstart", reset);
+  motion.addEventListener("change", stop);
+  return () => {
+    stop();
+    frame.removeEventListener("pointermove", move);
+    frame.removeEventListener("pointerleave", reset);
+    frame.removeEventListener("pointercancel", reset);
+    frame.removeEventListener("dragstart", reset);
+    motion.removeEventListener("change", stop);
+  };
+}
+
+type AlbumPreview = {
+  current: string;
+  previous?: string;
+  incoming?: string;
+};
+
+function alignAlbumPageMarks(region: HTMLDivElement) {
+  const album = region.closest(".album")!;
+  const canvas = region.closest(".library-canvas");
+  const controls = region.querySelectorAll<HTMLButtonElement>(".album-page-control");
+
+  function align() {
+    const ratio = window.devicePixelRatio;
+    const snap = (value: number) => Math.round(value * ratio) / ratio;
+    for (const control of controls) {
+      const box = control.getBoundingClientRect();
+      const style = getComputedStyle(control);
+      const mark = control.querySelector("canvas")!;
+      const pixelWidth = Math.round(parseFloat(style.getPropertyValue("--album-mark-width")) * ratio);
+      const pixelHeight = Math.round(parseFloat(style.getPropertyValue("--album-mark-height")) * ratio);
+      const width = pixelWidth / ratio;
+      const height = pixelHeight / ratio;
+      const left = control.classList.contains("previous")
+        ? box.left + parseFloat(style.paddingLeft)
+        : box.right - parseFloat(style.paddingRight) - width;
+      const top = box.top + (box.height - height) / 2;
+      // Paint at bitmap size, then scale so each bitmap pixel maps to a device pixel.
+      mark.style.width = pixelWidth + "px";
+      mark.style.height = pixelHeight + "px";
+      mark.style.left = snap(left) - box.left + "px";
+      mark.style.top = snap(top) - box.top + "px";
+      mark.style.transform = `scale(${1 / ratio})`;
+      if (mark.width === pixelWidth && mark.height === pixelHeight) continue;
+      mark.width = pixelWidth;
+      mark.height = pixelHeight;
+      const context = mark.getContext("2d")!;
+      context.fillStyle = style.color;
+      context.beginPath();
+      context.roundRect(0, 0, pixelWidth, pixelHeight, pixelWidth / 2);
+      context.fill();
+    }
+  }
+
+  function alignVisible() {
+    if (album.matches(":hover") || region.contains(document.activeElement)) align();
+  }
+
+  const observer = new ResizeObserver(alignVisible);
+  observer.observe(region);
+  album.addEventListener("pointerenter", align);
+  region.addEventListener("focusin", align);
+  canvas?.addEventListener("scroll", alignVisible, { passive: true });
+  window.addEventListener("resize", alignVisible);
+  alignVisible();
+  return () => {
+    observer.disconnect();
+    album.removeEventListener("pointerenter", align);
+    region.removeEventListener("focusin", align);
+    canvas?.removeEventListener("scroll", alignVisible);
+    window.removeEventListener("resize", alignVisible);
+  };
+}
+
 function AlbumPages({
   categoryId,
   name,
@@ -232,7 +375,7 @@ function AlbumPages({
   autoPlay: boolean;
 }) {
   const region = useRef<HTMLDivElement>(null);
-  const rail = useRef<HTMLDivElement>(null);
+  const frame = useRef<HTMLDivElement>(null);
   const storedStartKey = "atlas:album-start:" + categoryId;
   const [queue, setQueue] = useState(() => {
     const ids = images.map((image) => image.image_id);
@@ -252,18 +395,16 @@ function AlbumPages({
     () => new Map(images.map((image) => [image.image_id, image])),
     [images],
   );
-  const pages = useMemo(
-    () =>
-      queue.map((id) => byId.get(id)).filter((photo) => photo !== undefined),
-    [queue, byId],
-  );
-  const count = pages.length;
-  const loop = count > 1;
-  const start = loop ? 1 : 0;
-  const [index, setIndex] = useState(start);
+  const loop = queue.length > 1;
+  const [preview, setPreview] = useState<AlbumPreview>({ current: queue[0] });
+  const image = byId.get(preview.current) ?? images[0];
   const initialId = useRef(queue[0]);
-  const visibleId = useRef(queue[0]);
-  const target = useRef(start);
+
+  useEffect(() => attachAlbumTilt(frame.current!), []);
+
+  useLayoutEffect(() => {
+    if (loop) return alignAlbumPageMarks(region.current!);
+  }, [loop]);
 
   useEffect(() => {
     try {
@@ -278,43 +419,36 @@ function AlbumPages({
     const seen = new Set(retained);
     const added = [...byId.keys()].filter((id) => !seen.has(id));
     if (retained.length !== queue.length || added.length) {
-      setQueue([...retained, ...shuffled(added)]);
+      const next = [...retained, ...shuffled(added)];
+      setQueue(next);
+      setPreview(({ current, previous, incoming }) => {
+        if (!byId.has(current)) return { current: next[0] };
+        return {
+          current,
+          previous: previous && byId.has(previous) ? previous : undefined,
+          incoming: incoming && byId.has(incoming) ? incoming : undefined,
+        };
+      });
     }
   }, [byId, queue]);
-
-  useLayoutEffect(() => {
-    if (!count) return;
-    const current = pages.findIndex(
-      (image) => image.image_id === visibleId.current,
-    );
-    const position = Math.max(0, current);
-    visibleId.current = pages[position].image_id;
-    target.current = position + start;
-    const node = rail.current!;
-    node.scrollTo({
-      left: target.current * node.clientWidth,
-      behavior: "instant",
-    });
-    setIndex(target.current);
-  }, [queue, count, start]);
 
   const turn = useCallback(
     (direction: number) => {
       if (!loop) return;
-      const next = target.current + direction;
-      if (next < 0 || next > count + 1) return;
-      target.current = next;
-      const node = rail.current!;
-      node.scrollTo({
-        left: next * node.clientWidth,
-        behavior: reduceMotion() ? "instant" : "smooth",
+      setPreview((state) => {
+        const target = queue.indexOf(state.incoming ?? state.current);
+        const position = target < 0 ? queue.indexOf(state.current) : target;
+        const id = queue[(position + direction + queue.length) % queue.length];
+        if (id === state.previous)
+          return { current: id, previous: state.current };
+        return { ...state, incoming: id === state.current ? undefined : id };
       });
     },
-    [count, loop],
+    [loop, queue],
   );
 
   useEffect(() => {
-    const node = rail.current!;
+    const node = frame.current!;
     let accumulated = 0;
     let lastEvent = 0;
     let lastTurn = -Infinity;
@@ -341,50 +475,13 @@ function AlbumPages({
       turn(direction);
     }
 
-    function settle() {
-      if (!node.clientWidth) return;
-      const position = Math.round(node.scrollLeft / node.clientWidth);
-      // The matching image at the other end makes this jump visually identical.
-      const wrapped =
-        position === 0 && loop
-          ? count
-          : position === count + 1 && loop
-            ? 1
-            : position;
-      target.current = wrapped;
-      if (pages[wrapped - start]) {
-        visibleId.current = pages[wrapped - start].image_id;
-      }
-      if (wrapped !== position) {
-        node.scrollTo({
-          left: wrapped * node.clientWidth,
-          behavior: "instant",
-        });
-      }
-      setIndex(wrapped);
-    }
-
     node.addEventListener("wheel", wheel, { passive: false });
-    node.addEventListener("scrollend", settle);
-    const resize = new ResizeObserver(() => {
-      if (!node.clientWidth) return;
-      node.scrollTo({
-        left: target.current * node.clientWidth,
-        behavior: "instant",
-      });
-    });
-    resize.observe(node);
-    return () => {
-      resize.disconnect();
-      node.removeEventListener("wheel", wheel);
-      node.removeEventListener("scrollend", settle);
-    };
-  }, [count, loop, turn, queue, start]);
+    return () => node.removeEventListener("wheel", wheel);
+  }, [loop, turn]);
 
   useEffect(() => {
     if (!autoPlay || !loop) return;
     const area = region.current!;
-    const node = rail.current!;
     let onScreen = false;
     let hovered = area.matches(":hover");
     let focused = area.contains(document.activeElement);
@@ -424,7 +521,6 @@ function AlbumPages({
     area.addEventListener("pointerleave", hover);
     area.addEventListener("focusin", focus);
     area.addEventListener("focusout", focus);
-    node.addEventListener("scrollend", schedule);
     document.addEventListener("visibilitychange", schedule);
     return () => {
       window.clearTimeout(timer);
@@ -433,72 +529,110 @@ function AlbumPages({
       area.removeEventListener("pointerleave", hover);
       area.removeEventListener("focusin", focus);
       area.removeEventListener("focusout", focus);
-      node.removeEventListener("scrollend", schedule);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [autoPlay, loop, turn, queue]);
+  }, [autoPlay, loop, turn]);
 
-  function edge(image: Photo) {
-    return (
-      <div className="album-leaf album-edge" aria-hidden="true" inert>
-        <img src={photo(image)} alt="" loading="lazy" draggable={false} />
-      </div>
+  function showIncoming(id: string) {
+    setPreview((state) =>
+      state.incoming === id ? { current: id, previous: state.current } : state,
     );
   }
 
+  const layers = [
+    { id: preview.previous, stage: "previous" },
+    { id: image.image_id, stage: "current" },
+    { id: preview.incoming, stage: "incoming" },
+  ];
+
   return (
-    <div className="album-pages" ref={region}>
-      <div
-        className="page-rail"
-        ref={rail}
-        role="group"
-        aria-label={name + " album pages"}
-        tabIndex={loop ? 0 : undefined}
-        onScroll={(event) => {
-          const node = event.currentTarget;
-          if (node.clientWidth)
-            setIndex(Math.round(node.scrollLeft / node.clientWidth));
-        }}
-        onKeyDown={(event) => {
-          if (!loop || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
-          event.preventDefault();
-          if (event.target !== rail.current)
-            rail.current?.focus({ preventScroll: true });
-          turn(event.key === "ArrowRight" ? 1 : -1);
-        }}
-      >
-        {loop && edge(pages[count - 1])}
-        {pages.map((image, number) => (
-          <div
-            className="album-leaf"
-            key={image.image_id}
-            inert={number + start !== index}
-          >
-            <ImagePage image={image} position={number + 1} open={open} />
+    <div
+      className="album-pages"
+      ref={region}
+      onKeyDown={(event) => {
+        if (!loop || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+        event.preventDefault();
+        turn(event.key === "ArrowRight" ? 1 : -1);
+      }}
+    >
+      <div className="album-preview-row">
+        <div
+          className="album-preview"
+          ref={frame}
+          role="group"
+          aria-label={name + " preview"}
+          tabIndex={loop ? 0 : undefined}
+          draggable
+          onDragStart={(event) => {
+            event.dataTransfer.setData(internalDrag, image.image_id);
+            event.dataTransfer.effectAllowed = "move";
+          }}
+        >
+          <div className="album-image-surface">
+            {layers.map(({ id, stage }) => {
+              const page = id && byId.get(id);
+              if (!page || (stage !== "current" && id === image.image_id))
+                return null;
+              const incoming = stage === "incoming";
+              return (
+                <img
+                  key={page.image_id}
+                  className="album-photo"
+                  data-stage={stage}
+                  src={photo(page)}
+                  alt=""
+                  loading={incoming ? "eager" : "lazy"}
+                  decoding="async"
+                  draggable={false}
+                  onLoad={incoming ? () => showIncoming(page.image_id) : undefined}
+                  onError={incoming ? () => showIncoming(page.image_id) : undefined}
+                />
+              );
+            })}
           </div>
-        ))}
-        {loop && edge(pages[0])}
+        </div>
+        {loop && (
+          <>
+            <button
+              type="button"
+              className="album-page-control previous"
+              aria-label={"Previous photo in " + name}
+              onClick={() => turn(-1)}
+            >
+              <canvas className="album-page-mark" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="album-page-control next"
+              aria-label={"Next photo in " + name}
+              onClick={() => turn(1)}
+            >
+              <canvas className="album-page-mark" aria-hidden="true" />
+            </button>
+          </>
+        )}
       </div>
-      {loop && (
-        <>
-          <button
-            type="button"
-            className="page-turn previous"
-            aria-label={"Previous page in " + name}
-            onClick={() => turn(-1)}
+      <div className="album-footer">
+        {image.palette.length > 0 && (
+          <div
+            className="album-palette"
+            role="img"
+            aria-label={"Color palette: " + image.palette.join(", ")}
           >
-            <ChevronLeft />
-          </button>
-          <button
-            type="button"
-            className="page-turn next"
-            aria-label={"Next page in " + name}
-            onClick={() => turn(1)}
-          >
-            <ChevronRight />
-          </button>
-        </>
-      )}
+            {image.palette.map((hex) => (
+              <span key={hex} style={{ backgroundColor: hex }} />
+            ))}
+          </div>
+        )}
+        <button
+          type="button"
+          className="album-detail border"
+          aria-label={"Detail for the current image in " + name}
+          onClick={(event) => open(image, event.currentTarget)}
+        >
+          Detail
+        </button>
+      </div>
     </div>
   );
 }
@@ -528,10 +662,12 @@ export function Album({
   onDragLeave: (event: DragEvent<HTMLElement>) => void;
   onDrop: (event: DragEvent<HTMLElement>) => void;
 }) {
-  const book = useRef<HTMLDivElement>(null);
+  const card = useRef<HTMLElement>(null);
+
   return (
     <article
       className={over ? "album drop-over" : "album"}
+      ref={card}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
@@ -540,31 +676,29 @@ export function Album({
         <button
           className="album-handle"
           title={name}
-          onClick={() => expand(from(book.current!))}
+          onClick={() => expand(from(card.current!))}
         >
           <span>{name}</span>
           <ArrowUpRight aria-hidden="true" />
         </button>
       </h2>
-      <div className="album-book" ref={book}>
-        {images.length ? (
-          <AlbumPages
-            categoryId={categoryId}
-            name={name}
-            images={images}
-            open={open}
-            autoPlay={autoPlay}
-          />
-        ) : (
-          <button
-            className="album-empty"
-            onClick={(event) => add(event.currentTarget)}
-          >
-            <ImagePlus aria-hidden="true" />
-            Add images
-          </button>
-        )}
-      </div>
+      {images.length ? (
+        <AlbumPages
+          categoryId={categoryId}
+          name={name}
+          images={images}
+          open={open}
+          autoPlay={autoPlay}
+        />
+      ) : (
+        <button
+          className="album-empty"
+          onClick={(event) => add(event.currentTarget)}
+        >
+          <ImagePlus aria-hidden="true" />
+          Add images
+        </button>
+      )}
     </article>
   );
 }

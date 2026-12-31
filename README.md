@@ -17,10 +17,11 @@ Choose **Create library** on first launch. Close the last Design Atlas tab or ch
 ## Browse and import
 
 - **Library** and **Vocabulary** are the two dots at the top of the canvas. Hover or focus a dot to reveal its name. The magnifying glass on the right opens library search and colors.
-- Scroll over an album to turn its pages, or use its arrows. The album loops in both directions. The canvas adds columns as the desktop window widens. Click the collection name to unfold the entire album. The dashed **+** creates a collection.
+- Hover an album to reveal the paging bars along its edges. Click either bar, scroll over the preview, or focus the preview and press the left or right arrow key to cycle through its images. The canvas adds columns as the desktop window widens. Click the collection name to open the full collection. The dashed **+** creates a collection.
 - Each album shuffles its photos into a queue when the library page loads. Auto-play and manual navigation share that order, so scrolling back returns to the photos you just saw. With browser storage enabled, albums with multiple photos skip the previous starting photo. Visible albums turn at independent intervals of about 5–15 seconds. Hover or focus an album to hold its current photo. Use **Autoplay albums** in Settings to control automatic paging.
 - In Library, paste an image with **⌘V** or **Ctrl+V** to open the import draft. You can also drop images onto an album or its expanded view. Add files and an optional source URL in the draft. Its status indicates whether the import will queue paid analysis.
-- Each photo is an individual album page, including photos previously uploaded as a set. The album fits the whole image into a consistent frame, and the expanded collection shows images at their original proportions. Click an image to see its tags, colors, and notes.
+- Each album previews one photo at a time in a fixed landscape frame, cropping to fill it. The current image's color palette appears below the preview. Use **Detail** to see its tags, colors, and notes. The expanded collection shows images at their original proportions.
+- Hover an album preview to enlarge the image and tilt it around its center. The tilt follows the pointer with a slight delay, then settles back when the pointer leaves. Reduced motion keeps the preview still.
 
 ## Your library
 
